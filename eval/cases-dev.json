@@ -32,7 +32,23 @@
     ]
   },
   {
-    "id": "keyword-004",
+    "id": "no_shared_term-004",
+    "category": "no_shared_term",
+    "query": "协会的野外观察总结多久交一次",
+    "expected": [
+      "00_Inbox/Conversations/2026-03-01-观鸟记录整理.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-005",
+    "category": "no_shared_term",
+    "query": "how often does the club want the sighting logs compiled",
+    "expected": [
+      "00_Inbox/Conversations/2026-03-01-观鸟记录整理.md"
+    ]
+  },
+  {
+    "id": "keyword-006",
     "category": "keyword",
     "query": "镜头清洁指南",
     "expected": [
@@ -40,7 +56,7 @@
     ]
   },
   {
-    "id": "paraphrase-005",
+    "id": "paraphrase-007",
     "category": "paraphrase",
     "query": "关于镜头清洁指南的内容",
     "expected": [
@@ -48,7 +64,7 @@
     ]
   },
   {
-    "id": "vague_topic-006",
+    "id": "vague_topic-008",
     "category": "vague_topic",
     "query": "那篇讲镜头清洁指南的笔记",
     "expected": [
@@ -56,7 +72,7 @@
     ]
   },
   {
-    "id": "cross_lingual-007",
+    "id": "cross_lingual-009",
     "category": "cross_lingual",
     "query": "what does my note say about 镜头清洁指南",
     "expected": [
@@ -64,7 +80,23 @@
     ]
   },
   {
-    "id": "keyword-008",
+    "id": "no_shared_term-010",
+    "category": "no_shared_term",
+    "query": "how often should I wipe the front glass of my spotting scope",
+    "expected": [
+      "00_Inbox/Web/镜头清洁指南.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-011",
+    "category": "no_shared_term",
+    "query": "单筒望远镜的物镜多久保养一次",
+    "expected": [
+      "00_Inbox/Web/镜头清洁指南.md"
+    ]
+  },
+  {
+    "id": "keyword-012",
     "category": "keyword",
     "query": "Watering Schedule",
     "expected": [
@@ -72,7 +104,7 @@
     ]
   },
   {
-    "id": "paraphrase-009",
+    "id": "paraphrase-013",
     "category": "paraphrase",
     "query": "关于Watering Schedule的内容",
     "expected": [
@@ -80,7 +112,7 @@
     ]
   },
   {
-    "id": "vague_topic-010",
+    "id": "vague_topic-014",
     "category": "vague_topic",
     "query": "那篇讲Watering Schedule的笔记",
     "expected": [
@@ -88,7 +120,7 @@
     ]
   },
   {
-    "id": "cross_lingual-011",
+    "id": "cross_lingual-015",
     "category": "cross_lingual",
     "query": "关于 watering schedule 的记录",
     "expected": [
@@ -96,7 +128,23 @@
     ]
   },
   {
-    "id": "keyword-012",
+    "id": "no_shared_term-016",
+    "category": "no_shared_term",
+    "query": "示范花园冬天多久浇一次水",
+    "expected": [
+      "10_Notes/watering-schedule.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-017",
+    "category": "no_shared_term",
+    "query": "how frequently is the fern bed watered during summer",
+    "expected": [
+      "10_Notes/watering-schedule.md"
+    ]
+  },
+  {
+    "id": "keyword-018",
     "category": "keyword",
     "query": "设备清单",
     "expected": [
@@ -104,7 +152,7 @@
     ]
   },
   {
-    "id": "proper_noun-013",
+    "id": "proper_noun-019",
     "category": "proper_noun",
     "query": "望远镜",
     "expected": [
@@ -112,7 +160,7 @@
     ]
   },
   {
-    "id": "paraphrase-014",
+    "id": "paraphrase-020",
     "category": "paraphrase",
     "query": "关于设备清单的内容",
     "expected": [
@@ -120,7 +168,7 @@
     ]
   },
   {
-    "id": "vague_topic-015",
+    "id": "vague_topic-021",
     "category": "vague_topic",
     "query": "那篇讲设备清单的笔记",
     "expected": [
@@ -128,7 +176,7 @@
     ]
   },
   {
-    "id": "cross_lingual-016",
+    "id": "cross_lingual-022",
     "category": "cross_lingual",
     "query": "what does my note say about 设备清单",
     "expected": [
@@ -136,7 +184,23 @@
     ]
   },
   {
-    "id": "keyword-017",
+    "id": "no_shared_term-023",
+    "category": "no_shared_term",
+    "query": "协会有几台双筒和单筒可以外借",
+    "expected": [
+      "10_Notes/设备清单.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-024",
+    "category": "no_shared_term",
+    "query": "how many binoculars does the club keep in the shared cabinet",
+    "expected": [
+      "10_Notes/设备清单.md"
+    ]
+  },
+  {
+    "id": "keyword-025",
     "category": "keyword",
     "query": "Birdhouse Maintenance",
     "expected": [
@@ -144,7 +208,7 @@
     ]
   },
   {
-    "id": "paraphrase-018",
+    "id": "paraphrase-026",
     "category": "paraphrase",
     "query": "关于Birdhouse Maintenance的内容",
     "expected": [
@@ -152,7 +216,7 @@
     ]
   },
   {
-    "id": "vague_topic-019",
+    "id": "vague_topic-027",
     "category": "vague_topic",
     "query": "那篇讲Birdhouse Maintenance的笔记",
     "expected": [
@@ -160,7 +224,7 @@
     ]
   },
   {
-    "id": "cross_lingual-020",
+    "id": "cross_lingual-028",
     "category": "cross_lingual",
     "query": "关于 birdhouse maintenance 的记录",
     "expected": [
@@ -168,7 +232,23 @@
     ]
   },
   {
-    "id": "keyword-021",
+    "id": "no_shared_term-029",
+    "category": "no_shared_term",
+    "query": "when should the nesting boxes be cleaned out",
+    "expected": [
+      "20_Reference/birdhouse-maintenance.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-030",
+    "category": "no_shared_term",
+    "query": "繁殖季结束后鸟屋要怎么维护",
+    "expected": [
+      "20_Reference/birdhouse-maintenance.md"
+    ]
+  },
+  {
+    "id": "keyword-031",
     "category": "keyword",
     "query": "观察点",
     "expected": [
@@ -176,7 +256,7 @@
     ]
   },
   {
-    "id": "proper_noun-022",
+    "id": "proper_noun-032",
     "category": "proper_noun",
     "query": "湿地北岸",
     "expected": [
@@ -184,7 +264,7 @@
     ]
   },
   {
-    "id": "paraphrase-023",
+    "id": "paraphrase-033",
     "category": "paraphrase",
     "query": "关于观察点的内容",
     "expected": [
@@ -192,7 +272,7 @@
     ]
   },
   {
-    "id": "vague_topic-024",
+    "id": "vague_topic-034",
     "category": "vague_topic",
     "query": "那篇讲观察点的笔记",
     "expected": [
@@ -200,7 +280,7 @@
     ]
   },
   {
-    "id": "cross_lingual-025",
+    "id": "cross_lingual-035",
     "category": "cross_lingual",
     "query": "what does my note say about 观察点",
     "expected": [
@@ -208,7 +288,23 @@
     ]
   },
   {
-    "id": "proper_noun-026",
+    "id": "no_shared_term-036",
+    "category": "no_shared_term",
+    "query": "涨潮前后去哪里蹲守比较合适",
+    "expected": [
+      "20_Reference/观察点.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-037",
+    "category": "no_shared_term",
+    "query": "where are the hides at the north bank of the wetland",
+    "expected": [
+      "20_Reference/观察点.md"
+    ]
+  },
+  {
+    "id": "proper_noun-038",
     "category": "proper_noun",
     "query": "常见种",
     "expected": [
@@ -216,14 +312,35 @@
     ]
   },
   {
-    "id": "proper_noun-027",
+    "id": "no_shared_term-039",
+    "category": "no_shared_term",
+    "query": "湿地一共观察到多少种鸟",
+    "expected": [
+      "20_Reference/鸟种清单.md"
+    ]
+  },
+  {
+    "id": "no_shared_term-040",
+    "category": "no_shared_term",
+    "query": "which species have been seen at the wetland so far",
+    "expected": [
+      "20_Reference/鸟种清单.md"
+    ]
+  },
+  {
+    "id": "proper_noun-041",
     "category": "proper_noun",
     "query": "结论",
     "expected": [
       "90_Agent/research/2026-02-retrieval-pilot.md"
-    ],
-    "paths": [
-      "90_Agent"
+    ]
+  },
+  {
+    "id": "no_shared_term-042",
+    "category": "no_shared_term",
+    "query": "嵌入模型升级前要不要先跑一轮对照实验",
+    "expected": [
+      "90_Agent/research/2026-02-retrieval-pilot.md"
     ]
   }
 ]

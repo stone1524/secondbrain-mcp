@@ -20,7 +20,10 @@ from typing import Any
 
 from ..core.errors import GatewayError, InvalidArguments
 from ..core.locking import FileLock, LockConflictError
-from ..core.policy import NotePath, VaultPathError
+from ..core.policy import (
+    ARCHIVE_DIRNAME_KEY,
+    archive_scope_requested,
+)
 from ..index.embed import Embedder
 from ..index.indexer import Indexer
 from ..index.schema import SCHEMA_VERSION, connect, get_meta
@@ -130,11 +133,13 @@ def _ensure_index(indexer: Indexer, lock_dir, *, include_archive: bool = False) 
     ``include_archive`` indexes the archive lexically on that call. The archive
     is skipped by default (it is history), so a caller asking for it needs rows
     that were never written; without this the flag was accepted and always
-    returned nothing.
+    returned nothing. The two triggers get different notes: staleness is a
+    repair, archive-on-demand is the first time those rows ever existed —
+    reporting "index was stale" for the latter mislabels a healthy index.
     """
-    if not _index_is_stale(indexer.db_path, indexer.vault_root) and not (
-        include_archive and not _archive_indexed(indexer.db_path)
-    ):
+    stale = _index_is_stale(indexer.db_path, indexer.vault_root)
+    archive_missing = include_archive and not _archive_indexed(indexer.db_path)
+    if not stale and not archive_missing:
         return None
     try:
         with FileLock(lock_dir, indexer.db_path, relative_name="index-rebuild"):
@@ -148,7 +153,9 @@ def _ensure_index(indexer: Indexer, lock_dir, *, include_archive: bool = False) 
         return "index rebuild is running in another process; results may be partial"
     except Exception as error:  # noqa: BLE001 - a failed rebuild must not kill the read
         return f"lazy index rebuild failed: {error}; results may be missing"
-    return "index was stale (schema mismatch, empty, or written to); rebuilt automatically"
+    if stale:
+        return "index was stale (schema mismatch, empty, or written to); rebuilt automatically"
+    return "archive was not indexed yet; archived history was indexed on demand for this query"
 
 
 def _archive_indexed(db_path) -> bool:
@@ -158,9 +165,14 @@ def _archive_indexed(db_path) -> bool:
     except Exception:  # noqa: BLE001
         return False
     try:
+        # The prefix comes from the policy's archive literal (single source):
+        # a probe hardcoding its own spelling would go blind to the real
+        # archive location the moment anyone touched the policy. Bound
+        # parameter, never string interpolation.
         row = connection.execute(
             "SELECT COUNT(*) AS n FROM documents WHERE active = 1"
-            " AND lower(path) LIKE '98_archive/%'"
+            " AND lower(path) LIKE ?",
+            (f"{ARCHIVE_DIRNAME_KEY}/%",),
         ).fetchone()
         return bool(row["n"])
     except Exception:  # noqa: BLE001
@@ -186,7 +198,24 @@ def build_tools(
     searcher: Searcher,
     embedder: Embedder,
     lock_dir=None,
+    vault_root: Path | None = None,
+    is_demo_vault: bool = False,
+    degraded_reason: str | None = None,
 ) -> dict[str, ToolSpec]:
+    def _label_vault(payload: dict) -> dict:
+        """Stamp which vault produced an answer.
+
+        SB_VAULT_ROOT silently falls back to the bundled synthetic demo vault,
+        and a misconfigured client then receives confident-looking answers
+        from synthetic bird-watching notes with nothing in the payload saying
+        so. The vault root and the demo marker make the fallback visible in
+        the answers themselves, not only in a log the client never reads.
+        """
+        if vault_root is not None:
+            payload["vault_root"] = str(vault_root)
+        payload["is_demo_vault"] = is_demo_vault
+        return payload
+
     def search(
         query: str,
         limit: int = 8,
@@ -194,11 +223,17 @@ def build_tools(
         paths: list[str] | None = None,
         include_archive: bool = False,
     ) -> dict:
+        prefixes = tuple(paths or ())
         if lock_dir is not None:
-            note = _ensure_index(indexer, lock_dir, include_archive=include_archive)
+            # A prefix under 98_Archive is an ask for archived history just
+            # like include_archive: the scope layer lets it through either
+            # way, but the archive rows are only written when indexing is
+            # told to include them. Without this arm the query was allowed
+            # and answered zero, silently.
+            wants_archive = include_archive or archive_scope_requested(list(prefixes))
+            note = _ensure_index(indexer, lock_dir, include_archive=wants_archive)
         else:
             note = None
-        prefixes = tuple(paths or ())
         hits, diagnostics = searcher.search(
             Query(
                 text=query,
@@ -219,6 +254,13 @@ def build_tools(
             "diagnostics": diagnostics.as_dict(),
             "requires_note_read_for_full_evidence": True,
         }
+        _label_vault(payload)
+        if degraded_reason and not diagnostics.semantic_enabled:
+            # Why hybrid quietly became lexical: the embedder failed to load
+            # at startup. Without this field the payload promises mode=hybrid
+            # while diagnostics.semantic_enabled says false, and nothing
+            # explains the gap.
+            payload["degraded_reason"] = degraded_reason
         if note:
             payload["index_note"] = note
         if not hits:
@@ -227,10 +269,7 @@ def build_tools(
             )
         return payload
 
-    def index_rebuild(force: bool = False) -> dict:
-        report = indexer.rebuild(force=force)
-        _mark_index_clean(indexer.db_path)
-        return report.as_dict()
+    index_rebuild = index_rebuild_tool(indexer, lock_dir)
 
     def index_status_tool() -> dict:
         payload = dict(index_status(indexer.db_path))
@@ -239,6 +278,9 @@ def build_tools(
             if note:
                 payload["index_note"] = note
                 payload.update(index_status(indexer.db_path))
+        _label_vault(payload)
+        if degraded_reason:
+            payload["degraded_reason"] = degraded_reason
         return payload
 
     def tracking(write: bool):
@@ -279,8 +321,8 @@ def build_tools(
                 },
                 "required": ["note"],
             },
-            lambda note, offset=0, max_length=50000: notes.read(
-                note, offset=offset, max_length=max_length
+            lambda note, offset=0, max_length=50000: _label_vault(
+                notes.read(note, offset=offset, max_length=max_length)
             ),
         ),
         ToolSpec(
@@ -312,7 +354,15 @@ def build_tools(
                     "query": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 50},
                     "mode": {"type": "string", "enum": ["hybrid", "lexical"]},
-                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Vault-relative path prefixes (case-insensitive) that "
+                            "scope the search. A prefix inside 98_Archive counts "
+                            "as asking for archived history."
+                        ),
+                    },
                     "include_archive": {"type": "boolean"},
                 },
                 "required": ["query"],
@@ -323,7 +373,9 @@ def build_tools(
             "index_status",
             "Report index health, including how many chunks carry no vector. A "
             "non-zero null_embedding_chunks means embedding failed and the next "
-            "index_rebuild will retry it.",
+            "index_rebuild will retry it. May lazily rebuild a stale index "
+            "(slow on the first call / large vaults); use search or "
+            "index_rebuild if you need a pure read-only probe.",
             {"type": "object", "properties": {}},
             index_status_tool,
         ),
@@ -471,7 +523,8 @@ def build_tools(
             "archive",
             "Archive notes into the archive directory with a rollback manifest. "
             "hash is mandatory for every note: call note_read first and pass the "
-            "hash it returns. Run with dry_run=true first.",
+            "hash it returns. dry_run=true (the default) plans the moves and "
+            "writes nothing; pass dry_run=false to execute.",
             {
                 "type": "object",
                 "properties": {
@@ -491,12 +544,14 @@ def build_tools(
                 },
                 "required": ["notes"],
             },
-            mutating(lambda notes, dry_run=False: archive.archive(notes, dry_run=dry_run)),
+            mutating(lambda notes, dry_run=True: archive.archive(notes, dry_run=dry_run)),
         ),
         ToolSpec(
             "restore",
             "Restore notes from an archive batch. Manifest paths that are absolute "
-            "or traverse outside the vault are refused.",
+            "or traverse outside the vault are refused. dry_run=true (the "
+            "default) plans the restores and writes nothing; pass dry_run=false "
+            "to execute.",
             {
                 "type": "object",
                 "properties": {
@@ -506,13 +561,123 @@ def build_tools(
                 },
             },
             mutating(
-                lambda batch_id="latest", dry_run=False, only=None: archive.restore(
+                lambda batch_id="latest", dry_run=True, only=None: archive.restore(
                     batch_id, dry_run=dry_run, only=only
                 )
             ),
         ),
+        ToolSpec(
+            "archive_list_batches",
+            "List archive batches newest-first with their state, entry counts and "
+            "restore counts — the discovery path for the batch_id that restore() "
+            "needs, including after the session that created the batch is gone. "
+            "Read-only.",
+            {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                },
+            },
+            lambda limit=30: _label_vault({"batches": archive.list_batches(limit=limit)}),
+        ),
     ]
     return {spec.name: spec for spec in specs}
+
+
+def index_rebuild_tool(indexer: Indexer, lock_dir) -> Callable[..., Any]:
+    def index_rebuild(force: bool = False) -> dict:
+        # Same lock as the lazy rebuild path (_ensure_index): without it, two
+        # client processes rebuilding at once — or a rebuild racing index_status's
+        # initialize() — collided on the SQLite writer and surfaced as a raw
+        # sqlite3.OperationalError, which is not a GatewayError and therefore
+        # reached the caller as the SDK's opaque "Error executing tool".
+        if lock_dir is None:
+            report = indexer.rebuild(force=force)
+            _mark_index_clean(indexer.db_path)
+            return report.as_dict()
+        try:
+            with FileLock(lock_dir, indexer.db_path, relative_name="index-rebuild"):
+                report = indexer.rebuild(force=force)
+                _mark_index_clean(indexer.db_path)
+        except LockConflictError as error:
+            raise GatewayError(
+                "LOCK_BUSY",
+                "index rebuild is running in another process",
+                "Retry in a few seconds",
+            ) from error
+        return report.as_dict()
+
+    return index_rebuild
+
+
+def validate_arguments(spec: ToolSpec, arguments: dict) -> None:
+    """Enforce the declared schema server-side, at the dispatch boundary.
+
+    The declared constraints (enum, minimum, maximum, types) were published in
+    tool_manifest but never enforced: `mode: \"fuzzy\"` was silently treated as
+    lexical, and out-of-range limits flowed straight through. Only constraints
+    are checked here — missing *required* fields stay the service layer's
+    contract (that is where HASH_REQUIRED and friends carry their recovery
+    instructions). Unknown *fields* are refused right here: the wire path's
+    pydantic model drops them silently (extra=\"ignore\" in this SDK
+    generation, before the handler ever runs) and the in-process path's
+    TypeError mapping was an accident, not a schema check — a typo'd argument
+    name (`include_archve`) must be an INVALID_ARGUMENTS on both paths.
+    """
+    problems: list[str] = []
+    properties = spec.input_schema.get("properties", {})
+    if isinstance(arguments, dict):
+        unknown = sorted(set(arguments) - set(properties))
+        if unknown:
+            problems.append(
+                f"{spec.name} has unknown field(s): {', '.join(unknown)}"
+                f" (declared: {', '.join(sorted(properties)) or 'none'})"
+            )
+        for name, schema in properties.items():
+            if name in arguments and isinstance(schema, dict):
+                _check_value(spec.name, name, arguments[name], schema, problems)
+    if problems:
+        raise InvalidArguments(
+            "; ".join(problems), "Fix the arguments to match the tool schema"
+        )
+
+
+def _check_value(tool: str, path: str, value: object, schema: dict, problems: list[str]) -> None:
+    expected = schema.get("type")
+    if expected == "integer":
+        if not isinstance(value, int) or isinstance(value, bool):
+            problems.append(f"{tool}.{path} must be an integer")
+    elif expected == "number":
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            problems.append(f"{tool}.{path} must be a number")
+    elif expected == "string":
+        if not isinstance(value, str):
+            problems.append(f"{tool}.{path} must be a string")
+    elif expected == "boolean":
+        if not isinstance(value, bool):
+            problems.append(f"{tool}.{path} must be a boolean")
+    elif expected == "array":
+        if not isinstance(value, list):
+            problems.append(f"{tool}.{path} must be an array")
+        elif isinstance(schema.get("items"), dict):
+            for index, item in enumerate(value):
+                _check_value(tool, f"{path}[{index}]", item, schema["items"], problems)
+    elif expected == "object":
+        if not isinstance(value, dict):
+            problems.append(f"{tool}.{path} must be an object")
+        else:
+            for key, subschema in schema.get("properties", {}).items():
+                if key in value and isinstance(subschema, dict):
+                    _check_value(tool, f"{path}.{key}", value[key], subschema, problems)
+    if "enum" in schema and isinstance(value, (str, int)) and value not in schema["enum"]:
+        problems.append(f"{tool}.{path} must be one of {schema['enum']}")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        minimum = schema.get("minimum")
+        maximum = schema.get("maximum")
+        if isinstance(minimum, (int, float)) and value < minimum:
+            problems.append(f"{tool}.{path} must be >= {minimum}")
+        if isinstance(maximum, (int, float)) and value > maximum:
+            problems.append(f"{tool}.{path} must be <= {maximum}")
 
 
 def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool) -> dict:
@@ -543,11 +708,4 @@ def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool)
     }
 
 
-def validate_note_argument(note: str) -> None:
-    try:
-        NotePath.parse(".", note)
-    except VaultPathError as error:
-        raise InvalidArguments(str(error)) from error
-
-
-__all__ = ["GatewayError", "ToolSpec", "build_tools"]
+__all__ = ["GatewayError", "ToolSpec", "build_tools", "validate_arguments"]

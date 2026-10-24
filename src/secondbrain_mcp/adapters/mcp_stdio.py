@@ -13,12 +13,11 @@ exceptions are allowed to escape to the SDK.
 
 from __future__ import annotations
 
-import json
 import sys
 from typing import Any
 
 from ..core.audit import AuditLog
-from ..core.config import Settings, load_settings
+from ..core.config import ConfigError, Settings, load_settings
 from ..core.errors import GatewayError
 from ..index.embed import LexicalOnlyEmbedder, build_embedder
 from ..index.indexer import Indexer
@@ -26,17 +25,27 @@ from ..index.searcher import Searcher
 from ..services.archive import ArchiveService
 from ..services.notes import NoteService
 from ..services.review import ReviewService
-from ..tools.registry import ToolSpec, build_tools
+from ..tools.registry import ToolSpec, build_tools, validate_arguments
 
 
 def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec], Settings]:
     settings = settings or load_settings()
     settings.state_root.mkdir(parents=True, exist_ok=True)
     audit = AuditLog(settings.audit_log, agent_label=settings.agent_label)
+    degraded_reason: str | None = None
     try:
-        embedder = build_embedder(settings.embed_model, enabled=settings.semantic_enabled)
-    except Exception:  # noqa: BLE001 - a missing model must degrade, not crash startup
+        embedder = build_embedder(
+            settings.embed_model,
+            enabled=settings.semantic_enabled,
+            cache_dir=settings.model_cache,
+            batch_size=settings.embed_batch,
+        )
+    except Exception as error:  # noqa: BLE001 - a missing model must degrade, not crash startup
         embedder = LexicalOnlyEmbedder()
+        # Degrading silently broke the mode=hybrid promise: diagnostics said
+        # semantic_enabled=false while nothing explained why. The reason is
+        # surfaced on index_status and every degraded search instead.
+        degraded_reason = str(error) or error.__class__.__name__
 
     notes = NoteService(
         root=settings.vault_root,
@@ -60,6 +69,7 @@ def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec
         rrf_k=settings.rrf_k,
         rrf_depth=settings.rrf_depth,
         semantic_floor=settings.semantic_floor,
+        semantic_floor_cross=settings.semantic_floor_cross,
         semantic_min_tokens=settings.semantic_min_tokens,
         stub_body_chars=settings.stub_body_chars,
         stub_penalty=settings.stub_penalty,
@@ -73,6 +83,9 @@ def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec
             searcher=searcher,
             embedder=embedder,
             lock_dir=settings.lock_dir,
+            vault_root=settings.vault_root,
+            is_demo_vault=settings.is_demo_vault,
+            degraded_reason=degraded_reason,
         ),
         settings,
     )
@@ -85,7 +98,21 @@ def _error_payload(error: GatewayError) -> dict:
 def main() -> None:  # pragma: no cover - exercised by e2e tests in a subprocess
     from mcp.server.mcpserver import MCPServer
 
-    tools, settings = build_registry()
+    try:
+        tools, settings = build_registry()
+    except ConfigError as error:
+        # An uncaught ConfigError died with a raw traceback *before* the
+        # protocol started, so the MCP client only ever saw a closed stream
+        # and the recovery hint was buried in stderr noise it never reads.
+        # One actionable line, named after the variable to fix, is what the
+        # operator actually gets. (The CLI adapter renders the same error
+        # class the same way.)
+        print(
+            f"Configuration error: {error}",
+            "Set SB_VAULT_ROOT to an existing vault directory.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
     server = MCPServer("secondbrain-mcp")
 
     for name, spec in tools.items():
@@ -122,7 +149,14 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
             # The SDK passes every declared property, including omitted optional
             # ones as None. Dropping them lets each service's own defaults apply
             # instead of being overwritten by an explicit None.
-            return spec.handler(**{key: value for key, value in kwargs.items() if value is not None})
+            arguments = {
+                key: value for key, value in kwargs.items() if value is not None
+            }
+            # The declared schema (enum / minimum / maximum / types) is enforced
+            # here, on the wire path, exactly as dispatch() does in-process —
+            # otherwise the published schema is a lie the server never checks.
+            validate_arguments(spec, arguments)
+            return spec.handler(**arguments)
         except GatewayError as error:
             return _error_payload(error)
 
@@ -160,6 +194,7 @@ def dispatch(name: str, arguments: dict, tools: dict[str, ToolSpec]) -> dict:
             },
         }
     try:
+        validate_arguments(spec, arguments)
         return spec.handler(**arguments)
     except GatewayError as error:
         return _error_payload(error)
@@ -183,6 +218,3 @@ def tool_manifest(tools: dict[str, ToolSpec]) -> list[dict]:
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
-
-
-_ = json

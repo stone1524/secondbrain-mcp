@@ -76,7 +76,12 @@ def main(argv: list[str] | None = None) -> int:
             argv = ["--cases", str(cases_path), "--report", str(report_path)]
             if args.semantic:
                 argv.append("--semantic")
-            return eval_main(argv)
+            # Pass the already-resolved settings: the harness must score the
+            # same vault the cases were built from. Re-loading settings from the
+            # environment ignored --vault, so the cases named one vault's notes
+            # while the scoring index belonged to another — every case missed
+            # and the nightly run failed for the wrong reason.
+            return eval_main(argv, settings=settings)
     elif args.command == "search":
         prefixes = [part for part in args.paths.split(";") if part]
         payload = dispatch(

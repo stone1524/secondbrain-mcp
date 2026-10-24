@@ -57,7 +57,7 @@ def check_contract() -> dict:
     registry, settings = build_registry(settings)
 
     names = set(registry)
-    checks["surface_13_tools"] = len(names) == 13
+    checks["surface_14_tools"] = len(names) == 14
     checks["no_permanent_delete"] = not {"delete_note", "delete_file"} & names
 
     created = dispatch(
@@ -116,9 +116,19 @@ def check_contract() -> dict:
     searched = dispatch("search", {"query": "health body"}, registry)
     checks["search_hits"] = bool(searched.get("hits"))
 
-    archived = dispatch("archive", {"notes": [{"note": note, "hash": appended["hash"]}]}, registry)
+    # dry_run is passed explicitly (False): the registry's mutating wrappers
+    # default it to True, and this check exists to prove the archive/restore
+    # contract actually executes — a dry-run plan would make both checks pass
+    # while the real path stayed unexercised.
+    archived = dispatch(
+        "archive",
+        {"notes": [{"note": note, "hash": appended["hash"]}], "dry_run": False},
+        registry,
+    )
     checks["archive"] = archived.get("archived") == 1
-    restored = dispatch("restore", {"batch_id": archived["manifest"]}, registry)
+    restored = dispatch(
+        "restore", {"batch_id": archived["manifest"], "dry_run": False}, registry
+    )
     checks["restore"] = restored.get("restored") == 1
 
     audit = AuditLog(settings.audit_log, agent_label="health-check")
@@ -177,9 +187,6 @@ def check_live_index(settings: Settings) -> dict:
     # would DROP the snapshot and the probe would report an empty index as a
     # health failure when the real problem is "not rebuilt yet". Read the stamp
     # and report it; only a same-version snapshot is content-checked.
-    meta = dict(
-        sqlite3.connect(copy).execute("SELECT key, value FROM meta").fetchall()
-    ) if copy.exists() else {}
     meta: dict = {}
     if copy.exists():
         try:
@@ -207,6 +214,29 @@ def check_live_index(settings: Settings) -> dict:
     return checks
 
 
+def live_checks_pass(live: object) -> bool:
+    """Whether the live-section probe counts as passing.
+
+    The module's stated purpose is to prove the serving database answers, so
+    the exit code must notice when it doesn't. A probe that could not run at
+    all (snapshot failed, settings unreadable) is a failure; an empty index or
+    a dead search is a failure. A snapshot stamped at an older schema version
+    is deliberately *not* a failure — the comment in check_live_index marks it
+    informational: the running server is on older code and a rebuild is
+    pending, which is a warning about timing, not evidence of a broken index.
+    """
+    if not isinstance(live, dict):
+        return False
+    if "error" in live:
+        return False
+    if live.get("snapshot_available") is False:
+        return False
+    return (
+        live.get("live_documents_indexed") is not False
+        and live.get("live_search_functional") is not False
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     report = {
         "at": datetime.now(timezone.utc).isoformat(),
@@ -218,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         report["live"] = check_live_index(settings)
     except Exception as error:  # noqa: BLE001 - the live probe failing must be reported, not crash the check
         report["live"] = {"error": str(error)}
+    # The contract half exercises a scratch vault; only the live half proves
+    # the serving index answers, so it must gate the exit code too — a night
+    # where the live database is missing or empty is exactly the failure this
+    # command exists to catch ("Exit 0 when every check passes").
+    report["passed"] = bool(report["passed"]) and live_checks_pass(report["live"])
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["passed"] else 1
 

@@ -18,9 +18,11 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..core.config import load_settings
+from ..core.config import Settings, load_settings
 from ..index.embed import LexicalOnlyEmbedder
+from ..index.schema import schema_is_current
 from ..index.searcher import Query, Searcher
+from .run import refuse_stale_index
 
 
 @dataclass(slots=True)
@@ -86,12 +88,17 @@ def _build_shadow_embedder(settings):
     from ..index.embed import build_embedder
 
     try:
-        return build_embedder(settings.embed_model, enabled=settings.semantic_enabled)
+        return build_embedder(
+            settings.embed_model,
+            enabled=settings.semantic_enabled,
+            cache_dir=settings.model_cache,
+            batch_size=settings.embed_batch,
+        )
     except Exception:  # noqa: BLE001 - keep the comparison runnable without a model
         return LexicalOnlyEmbedder()
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--queries", required=True, help="JSON array of query strings")
     parser.add_argument("--limit", type=int, default=5)
@@ -102,7 +109,11 @@ def main(argv: list[str] | None = None) -> int:
 
     queries = json.loads(Path(args.queries).read_text(encoding="utf-8"))
     hub = Path(args.hub)
-    settings = load_settings()
+    settings = settings or load_settings()
+    # Same preflight as eval.run: a version-mismatched serving index must be a
+    # refusal, because the first search would initialize() it into a rebuild.
+    if not schema_is_current(settings.rag_db):
+        return refuse_stale_index(settings, "the shadow comparison")
     searcher = Searcher(settings.rag_db, embedder=_build_shadow_embedder(settings))
 
     # Expected answers, when the query file carries them. Without this the

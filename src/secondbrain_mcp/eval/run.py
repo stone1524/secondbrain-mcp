@@ -28,8 +28,9 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..core.config import load_settings
+from ..core.config import Settings, load_settings
 from ..index.embed import LexicalOnlyEmbedder, build_embedder
+from ..index.schema import schema_is_current
 from ..index.schema import status as index_status
 from ..index.searcher import Query, Searcher
 
@@ -40,7 +41,45 @@ CATEGORIES = (
     "technical",
     "cross_lingual",
     "vague_topic",
+    "no_shared_term",
 )
+
+# What a category actually measures, stated where the numbers are read. The
+# generator builds paraphrase/vague_topic/cross_lingual queries by wrapping the
+# note's own title/stem in a fixed template, and the searcher strips exactly
+# those templates (index/searcher._QUERY_WRAPPERS) — so a 1.0 there partially
+# measures the wrapper special-case itself, not independent vocabulary recall.
+# no_shared_term is the category that cannot be answered by identity at all.
+CATEGORY_MEASUREMENT_NOTES = {
+    "paraphrase": (
+        "query wraps the title in a template the searcher strips; measures "
+        "wrapper-strip identity, not vocabulary paraphrase"
+    ),
+    "vague_topic": "same wrapper-strip identity as paraphrase, vague phrasing",
+    "cross_lingual": (
+        "query wraps the title/stem verbatim in the other language; largely "
+        "identity match across scripts, not translation recall"
+    ),
+    "no_shared_term": (
+        "shares no term with the note's title/stem/headings; a rank-1 here can "
+        "only come from the vector channel"
+    ),
+    "technical": (
+        "the demo vault contains no backticked identifiers; expected to be "
+        "empty (cases: 0) there"
+    ),
+}
+
+# The categories whose queries are derived from the note's own title/stem —
+# everything the mechanical generator produces. The recall gate is scoped to
+# these because that is the distribution its 0.85 threshold was calibrated
+# on. The no_shared_term probes are *designed* to be lexically weak; folding
+# them into the same aggregate would ask a lexical-only CI run to answer
+# zero-overlap queries — a gate that cannot go green, the unfalsifiable-gate
+# defect in reverse. The probes carry their own dedicated gate instead
+# (semantic_rank1_wins) and stay visible in the headline recall and
+# by_category readouts.
+TITLE_DERIVED_CATEGORIES = tuple(c for c in CATEGORIES if c != "no_shared_term")
 
 
 @dataclass(slots=True)
@@ -60,29 +99,50 @@ class EvalReport:
     privacy_hits: int = 0
     index_leaks: int = 0
     corpus_snapshot: str = ""
+    # Notes that owe vectors but whose every chunk sits under the semantic
+    # minimum-token gate: the vector channel can never surface them, so a
+    # semantic miss on such a note is "unmeasurable", not "measured failure".
+    semantic_blind_notes: list[str] = field(default_factory=list)
 
-    def recall_at(self, k: int) -> float:
-        if not self.cases:
+    def recall_at(self, k: int, categories: tuple[str, ...] | None = None) -> float:
+        """Recall@k over all cases, or over one category subset (the recall
+        gate passes TITLE_DERIVED_CATEGORIES — see that constant for why)."""
+        pool = (
+            self.cases
+            if categories is None
+            else [case for case in self.cases if case.category in categories]
+        )
+        if not pool:
             return 0.0
-        hits = sum(1 for case in self.cases if case.rank is not None and case.rank < k)
-        return hits / len(self.cases)
+        hits = sum(1 for case in pool if case.rank is not None and case.rank < k)
+        return hits / len(pool)
 
     def by_category(self) -> dict:
         grouped: dict[str, list[CaseResult]] = {}
         for case in self.cases:
             grouped.setdefault(case.category, []).append(case)
-        return {
-            category: {
+        # Emit the full category set, zeros included: an omitted category is
+        # indistinguishable from a passing one at a glance, and "never tested"
+        # is exactly the blindness this harness exists to surface.
+        every = list(CATEGORIES) + sorted(set(grouped) - set(CATEGORIES))
+        table: dict[str, dict] = {}
+        for category in every:
+            items = grouped.get(category, [])
+            if not items:
+                table[category] = {"cases": 0, "recall_at_5": 0.0, "rank_1": 0.0}
+                continue
+            table[category] = {
                 "cases": len(items),
                 "recall_at_5": round(
-                    sum(1 for item in items if item.rank is not None and item.rank < 5) / len(items), 4
+                    sum(1 for item in items if item.rank is not None and item.rank < 5)
+                    / len(items),
+                    4,
                 ),
                 "rank_1": round(
                     sum(1 for item in items if item.rank == 0) / len(items), 4
                 ),
             }
-            for category, items in sorted(grouped.items())
-        }
+        return table
 
     def as_dict(self) -> dict:
         return {
@@ -90,9 +150,14 @@ class EvalReport:
             "cases": len(self.cases),
             "recall_at_5": round(self.recall_at(5), 4),
             "recall_at_1": round(self.recall_at(1), 4),
+            "title_derived_recall_at_5": round(
+                self.recall_at(5, TITLE_DERIVED_CATEGORIES), 4
+            ),
             "by_category": self.by_category(),
+            "category_notes": dict(CATEGORY_MEASUREMENT_NOTES),
             "semantic_rank1_wins": self.semantic_wins,
             "null_embedding_chunks": self.null_vectors,
+            "semantic_blind_notes": sorted(self.semantic_blind_notes),
             "privacy_leakage": self.privacy_hits,
             "index_side_leak": self.index_leaks,
             "results": [
@@ -123,6 +188,30 @@ def corpus_snapshot(db_path: Path) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
+def is_semantic_win(rank: int | None, lexical_notes: list[str], expected: list[str]) -> bool:
+    """A semantic win means the vector channel changed the rank-1 answer.
+
+    The hybrid result ranks an expected note first *and* the lexical channel's
+    own rank-1 was not it — so the #1 answer exists only because vectors
+    participated (the note was either absent from the lexical ranking entirely
+    or promoted from #2+ by the semantic vote).
+
+    The first version of this predicate demanded that the *entire* lexical
+    top-5 miss the note. On a small corpus that is structurally unsatisfiable:
+    the demo vault's default scope holds 9 documents, so the lexical top-5
+    covers 5/9 of the pool and a genuinely zero-overlap query still landed its
+    target in the lexical top-5 on noise alone — the gate read 0 no matter how
+    good the vector channel was, the unfalsifiable-gate defect in reverse.
+    Requiring a lexical *rank-1* miss keeps the anti-inflation property that
+    matters (a case the keyword channel already answered first never counts)
+    while letting a real #2–#5 → #1 promotion count as evidence the channel is
+    not dead weight — which is what the gate claims to prove.
+    """
+    if rank != 0:
+        return False
+    return not lexical_notes or lexical_notes[0] not in expected
+
+
 def run_cases(
     cases: list[dict],
     searcher: Searcher,
@@ -147,12 +236,11 @@ def run_cases(
                 expected=expected,
             )
         )
-        # A semantic win means the note appears only when vectors participate.
         lexical_hits, _ = searcher.search(
             Query(text=case["query"], prefixes=prefixes, limit=5, mode="lexical")
         )
         lexical_notes = [hit.note for hit in lexical_hits]
-        if rank == 0 and (not lexical_notes or lexical_notes[0] not in expected):
+        if is_semantic_win(rank, lexical_notes, expected):
             report.semantic_wins += 1
     report.null_vectors = index_status(db_path)["null_embedding_chunks"]
     return report
@@ -199,16 +287,129 @@ def index_side_leak(db_path: Path) -> int:
         connection.close()
 
 
-def main(argv: list[str] | None = None) -> int:
+def refuse_stale_index(settings: Settings, what: str) -> int:
+    """Print the shared refusal for a non-current index and return exit code 2.
+
+    Both eval entry points (``run`` and ``shadow``) preflight read-only: a
+    database whose schema this code would DROP is a refusal, not something to
+    evaluate against. Searcher.search begins with initialize(), which silently
+    wipes a version-mismatched index in place — one nightly run against a live
+    vault could destroy the serving index mid-session, then hash an empty
+    table into a plausible-looking corpus snapshot. Detection never touches
+    initialize(); see schema.schema_is_current. The refusal blocks used to
+    exist as two near-identical copies that drifted in wording; ``what``
+    names the operation being refused.
+    """
+    print(
+        json.dumps(
+            {
+                "error": "index_rebuild_pending",
+                "message": (
+                    f"{settings.rag_db} is missing, unreadable, or stamped at a "
+                    f"different schema version; running {what} against it would "
+                    "drop and rebuild the serving index."
+                ),
+                "recovery": "Run index_rebuild first, then re-run.",
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+    return 2
+
+
+def active_documents(db_path: Path) -> int:
+    """Read-only count of live documents; refuses nothing by itself."""
+    import sqlite3
+
+    connection = sqlite3.connect(db_path)
+    try:
+        row = connection.execute(
+            "SELECT COUNT(*) FROM documents WHERE active = 1"
+        ).fetchone()
+        return int(row[0])
+    finally:
+        connection.close()
+
+
+def refuse_empty_index(settings: Settings) -> int:
+    """A schema-current but *empty* index is a refusal, not a 0.0 score.
+
+    The schema check alone cannot catch this shape: a database that was
+    initialize()d against the wrong (or empty) vault is stamped current and
+    holds zero active rows. Scoring it once produced a committed report with
+    recall 0.0 on every case and ``corpus_snapshot`` equal to
+    ``sha256(b"")[:16]`` — a plausible-looking artifact of a bad run. Refuse
+    before any case is searched, on the ``python -m`` path as well as the CLI
+    one.
+    """
+    print(
+        json.dumps(
+            {
+                "error": "index_empty",
+                "message": (
+                    f"{settings.rag_db} holds no active documents. A recall "
+                    "score against an empty corpus measures the run, not the "
+                    "retriever."
+                ),
+                "recovery": "Point SB_VAULT_ROOT/SB_RAG_DB at the vault that "
+                "was indexed (or run index_rebuild), then re-run.",
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
+    return 2
+
+
+def notes_below_semantic_min_tokens(db_path: Path, min_tokens: int) -> list[str]:
+    """Embed-eligible notes whose active chunks *combined* are under the gate.
+
+    ``_apply_semantic_gates`` drops a candidate when both its own chunk and
+    its note-level token total sit under ``semantic_min_tokens``, so such a
+    note can never be surfaced by the vector channel — a semantic miss on it
+    is unmeasurable, not measured failure. Reported so a per-category 0 on
+    short notes reads as coverage loss, not model quality. The note-level
+    total mirrors the gate exactly (SUM over active chunks), so this list and
+    the gate can never disagree about who is blind.
+    Lexical-only documents (file stubs) never owe vectors and are excluded.
+    """
+    import sqlite3
+
+    connection = sqlite3.connect(db_path)
+    try:
+        rows = connection.execute(
+            "SELECT d.path FROM documents d"
+            " WHERE d.active = 1 AND d.embed_state IN ('EMBEDDED', 'FAILED')"
+            " AND (SELECT COALESCE(SUM(c.token_count), 0) FROM chunks c"
+            "      WHERE c.path = d.path AND c.active = 1) < ?",
+            (min_tokens,),
+        ).fetchall()
+        return [row[0] for row in rows]
+    finally:
+        connection.close()
+
+
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--cases", required=True, help="dev or test case file")
     parser.add_argument("--report", default="eval-report.json")
     parser.add_argument("--semantic", action="store_true", help="Enable the embedding backend")
     args = parser.parse_args(argv)
 
-    settings = load_settings()
+    settings = settings or load_settings()
+    if not schema_is_current(settings.rag_db):
+        return refuse_stale_index(settings, "the evaluation")
+    if active_documents(settings.rag_db) == 0:
+        return refuse_empty_index(settings)
+
     embedder = (
-        build_embedder(settings.embed_model, enabled=True)
+        build_embedder(
+            settings.embed_model,
+            enabled=True,
+            cache_dir=settings.model_cache,
+            batch_size=settings.embed_batch,
+        )
         if args.semantic
         else LexicalOnlyEmbedder()
     )
@@ -218,9 +419,19 @@ def main(argv: list[str] | None = None) -> int:
     report.corpus_snapshot = corpus_snapshot(settings.rag_db)
     report.privacy_hits = privacy_probe(searcher)
     report.index_leaks = index_side_leak(settings.rag_db)
+    report.semantic_blind_notes = notes_below_semantic_min_tokens(
+        settings.rag_db, searcher.semantic_min_tokens
+    )
 
     payload = report.as_dict()
-    # Four gates, all of them falsifiable. The documented contract had four and
+    # Provenance a bare score cannot carry: which vault was indexed and which
+    # case file was scored, so a report can be reproduced (or exposed as a
+    # wrong-vault artifact) after the fact.
+    payload["vault_root"] = str(settings.vault_root)
+    payload["cases_digest"] = hashlib.sha256(
+        Path(args.cases).read_bytes()
+    ).hexdigest()[:16]
+    # Five gates, all of them falsifiable. The documented contract had four and
     # the code implemented three: `semantic_rank1_wins >= 1` was printed in the
     # README and in docs/evaluation.md but never evaluated, so a run reporting
     # zero semantic wins still said `passed: true`. In lexical-only mode the
@@ -228,7 +439,13 @@ def main(argv: list[str] | None = None) -> int:
     # applicable rather than silently passing or silently failing.
     semantic_applicable = args.semantic
     payload["gates"] = {
-        "recall_at_5>=0.85": report.recall_at(5) >= 0.85,
+        # Scoped to title-derived cases: the 0.85 bar was calibrated on that
+        # distribution, and the zero-overlap probes are designed to be weak
+        # exactly where these cases are strong. The probes keep their own
+        # dedicated gate below and stay in the headline recall_at_5 above.
+        "title_derived_recall_at_5>=0.85": (
+            report.recall_at(5, TITLE_DERIVED_CATEGORIES) >= 0.85
+        ),
         "privacy_leakage==0": report.privacy_hits == 0,
         "index_side_leak==0": report.index_leaks == 0,
         "null_embedding_chunks==0": report.null_vectors == 0,
@@ -243,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         value for value in payload["gates"].values() if value is not None
     )
     Path(args.report).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(json.dumps({key: payload[key] for key in ("recall_at_5", "recall_at_1", "semantic_rank1_wins", "null_embedding_chunks", "privacy_leakage", "index_side_leak", "gates", "passed")}, indent=2))
+    print(json.dumps({key: payload[key] for key in ("recall_at_5", "recall_at_1", "title_derived_recall_at_5", "semantic_rank1_wins", "null_embedding_chunks", "privacy_leakage", "index_side_leak", "gates", "passed")}, indent=2))
     return 0 if payload["passed"] else 1
 
 

@@ -1,22 +1,19 @@
-"""secondbrain-mcp: safety-first building blocks for agent-writable knowledge bases."""
+"""secondbrain-mcp: safety-first building blocks for agent-writable knowledge bases.
 
-from .archive import Archiver
-from .audit import AuditLog
-from .hashing import HashConflictError, ensure_hash_matches, sha256_file
-from .locking import FileLock, LockConflictError
-from .paths import PrivateNoteError, VaultPathError, VaultPaths
+This facade deliberately re-exports nothing. It used to re-export the v1
+module classes (``Archiver``, ``AuditLog``, ``FileLock``, ``VaultPaths``), but
+v2 judged several of those implementations defective and rewrote them — the v1
+``Archiver`` moved files before writing the rollback manifest, the v1
+``FileLock`` had no ownership token and could retire the next holder's lock,
+and the v1 ``AuditLog`` wrote unchained JSONL. Handing those classes to
+``import secondbrain_mcp`` users as the package's public API advertised safety
+properties the objects did not have. The current building blocks live in
+:mod:`secondbrain_mcp.core` (paths, locking, audit, atomic writes) and
+:mod:`secondbrain_mcp.services` (notes, archive, review). The superseded v1
+modules (``server.py``, ``tools.py``, ``retrieval.py``, ``hashing.py``,
+``locking.py``, ``paths.py``, ``archive.py``, ``audit.py``) have been deleted.
+"""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
-__all__ = [
-    "Archiver",
-    "AuditLog",
-    "FileLock",
-    "HashConflictError",
-    "LockConflictError",
-    "PrivateNoteError",
-    "VaultPathError",
-    "VaultPaths",
-    "ensure_hash_matches",
-    "sha256_file",
-]
+__all__: list[str] = []
