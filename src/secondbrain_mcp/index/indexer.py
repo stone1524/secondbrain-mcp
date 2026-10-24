@@ -171,13 +171,14 @@ class Indexer:
             if not force and self._is_complete(connection, note.rel, content_hash, decision):
                 report.unchanged += 1
                 continue
+            # No content in `pending`: only the path and the indexing decision.
+            # Collecting the decoded text here held the whole changed set — on a
+            # first build or force rebuild, the entire vault — in memory at
+            # once; _write_one re-reads each file when it is that file's turn.
             pending.append(
                 {
                     "rel": note.rel,
-                    "hash": content_hash,
-                    "content": payload.decode("utf-8", errors="replace"),
                     "decision": decision,
-                    "mtime": file.stat().st_mtime,
                 }
             )
         report.details["visited"] = len(visited)
@@ -214,7 +215,33 @@ class Indexer:
 
     def _write_one(self, connection: sqlite3.Connection, item: dict, report: IndexReport) -> None:
         rel = item["rel"]
-        chunks = chunk_note(item["content"], filename=Path(rel).stem)
+        # Read at write time, not at scan time: pending carries no content. The
+        # hash and mtime are recomputed from the bytes actually indexed, so the
+        # completeness bookkeeping can never stamp a file it did not read.
+        try:
+            payload = (self.vault_root / rel).read_bytes()
+        except FileNotFoundError:
+            # Moved between the scan and this write (the nightly archiver runs
+            # just before the indexer); the next run picks it up.
+            report.vanished += 1
+            return
+        except OSError as error:
+            report.skipped += 1
+            report.details.setdefault("read_errors", []).append(f"{rel}: {error}")
+            return
+        content = payload.decode("utf-8", errors="replace")
+        content_hash = sha256_bytes(payload)
+        try:
+            mtime = (self.vault_root / rel).stat().st_mtime
+        except FileNotFoundError:
+            # The same archiver race the read above defends against, one system
+            # call later: the file existed for read_bytes and was gone for stat.
+            # Counting it vanished (the next run picks it up) instead of letting
+            # the exception abort the loop, which rolled back every completed
+            # write of the run — including files whose embedding already ran.
+            report.vanished += 1
+            return
+        chunks = chunk_note(content, filename=Path(rel).stem)
         self._delete_document_rows(connection, rel)
 
         inserted: list[tuple[str, str]] = []
@@ -254,10 +281,10 @@ class Indexer:
             " updated_at, embed_state, active) VALUES(?, ?, ?, ?, ?, ?, 1)",
             (
                 rel,
-                item["hash"],
-                len(item["content"].encode("utf-8")),
-                item["mtime"],
-                datetime.fromtimestamp(item["mtime"], timezone.utc).isoformat(),
+                content_hash,
+                len(payload),
+                mtime,
+                datetime.fromtimestamp(mtime, timezone.utc).isoformat(),
                 embed_state,
             ),
         )

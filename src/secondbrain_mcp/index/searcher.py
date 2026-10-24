@@ -15,18 +15,20 @@ Why the gates
 On a 22-document live corpus, near-empty persona placeholders sat close to the
 corpus centroid. With lexical score 0 they still entered the candidate set
 through cosine alone and out-ranked substantive notes on unrelated queries. Two
-gates remove that: a semantic-only hit must clear both a similarity floor and a
-minimum token count, and a near-empty body is down-weighted.
+gates remove that: a semantic-only hit must clear a similarity floor (calibrated
+per query/note language pair — a zh-tuned model loses cosine across the zh/en
+boundary, so cross-language pairs face a lower floor) and a minimum token count
+(measured at note granularity — a section-split note is substantive as a whole),
+and a near-empty body is down-weighted.
 """
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-
-import numpy as np
 
 from ..core.policy import (
     Zone,
@@ -38,6 +40,14 @@ from ..core.policy import (
 )
 from .embed import Embedder, LexicalOnlyEmbedder
 from .schema import initialize
+from .text import cjk_ratio
+
+# numpy is imported inside the methods that use it, not here: this module is on
+# the stdio entry's import path, and a lexical-only install (no numpy) must be
+# able to boot the server *and answer queries*. Only the vector paths
+# (_load_vectors, _semantic) need numpy — they cannot run without an embedding
+# backend, which itself requires the semantic extra. BM25's idf deliberately
+# uses math.log so the lexical path never touches numpy at all.
 
 BM25_K1 = 1.2
 BM25_B = 0.75
@@ -71,6 +81,21 @@ def query_cores(text: str) -> list[str]:
             if core:
                 cores.append(core)
     return cores
+
+
+# Everything non-alphanumeric in one character class. CPython's ``\w`` is
+# exactly ``str.isalnum()`` plus the underscore, so ``[\W_]`` is precisely the
+# complement the old per-character generator kept — identical output, one
+# C-level substitution instead of a Python loop over every character. This key
+# is computed for every structural field and for up to 8000 body characters of
+# every candidate note on every query; the generator form was the
+# second-largest cost in the profiled lexical path.
+_NON_ALNUM = re.compile(r"[\W_]+")
+
+
+def phrase_key(value: str) -> str:
+    """Punctuation-free, lower-case comparison key of a title, stem or body."""
+    return _NON_ALNUM.sub("", value.lower())
 
 
 @dataclass(slots=True)
@@ -141,6 +166,7 @@ class Searcher:
         rrf_k: int = 60,
         rrf_depth: int = 50,
         semantic_floor: float = 0.55,
+        semantic_floor_cross: float = 0.42,
         semantic_min_tokens: int = 20,
         stub_body_chars: int = 120,
         stub_penalty: float = 0.5,
@@ -150,10 +176,32 @@ class Searcher:
         self.rrf_k = rrf_k
         self.rrf_depth = rrf_depth
         self.semantic_floor = semantic_floor
+        # Floor for query/note pairs on opposite sides of the CJK/Latin
+        # boundary; see _apply_semantic_gates for why it is lower.
+        self.semantic_floor_cross = semantic_floor_cross
         self.semantic_min_tokens = semantic_min_tokens
         self.stub_body_chars = stub_body_chars
         self.stub_penalty = stub_penalty
-        self._cache: dict = {"generation": None, "matrix": None, "ids": None, "vectors_by_chunk": None}
+        self._cache: dict = {"key": None, "matrix": None, "ids": None, "paths": None}
+        # Corpus statistics (document count, prose length average, per-note body
+        # sizes) are query-independent; caching them per index state keeps three
+        # whole-chunks-table scans off every query. The key is
+        # (schema_version, generation): generation alone is NOT monotonic —
+        # initialize(force=True) drops the meta table (schema.py) and the
+        # counter restarts at 1, so a long-lived Searcher would keep serving
+        # the previous index's stats across a force rebuild that lands on the
+        # same number. Every force rebuild runs DDL, which bumps
+        # schema_version; every incremental rebuild bumps generation; reads
+        # bump neither (verified: key 12/'1' → 30/'1' across force, 30/'1' →
+        # 30/'2' incremental, unchanged without writes).
+        # Separate dict because _load_vectors replaces self._cache wholesale.
+        self._stats_cache: dict = {
+            "key": None,
+            "document_count": 1,
+            "average_body": 1.0,
+            "note_bodies": None,
+            "note_tokens": None,
+        }
 
     # ---------- public ----------
 
@@ -171,7 +219,15 @@ class Searcher:
                     gates_applied=(),
                 )
             scope = self._scope(query)
-            lexical = self._lexical(connection, query.text, tokens, scope)
+            note_bodies = self._note_bodies(connection, generation)
+            lexical = self._lexical(
+                connection,
+                query.text,
+                tokens,
+                scope,
+                note_bodies=note_bodies,
+                generation=generation,
+            )
             semantic_enabled = query.mode == "hybrid" and not isinstance(
                 self.embedder, LexicalOnlyEmbedder
             )
@@ -182,10 +238,16 @@ class Searcher:
             )
             gates: list[str] = []
             if semantic_enabled:
-                semantic, gates = self._apply_semantic_gates(semantic)
-            hits = self._fuse(
-                lexical, semantic, scope, query, self._note_bodies(connection)
-            )
+                # Script verdicts are computed once per query (the query text)
+                # and once per candidate (its chunk content) inside the gates;
+                # a pair on opposite sides of the CJK/Latin boundary faces the
+                # lower cross-language floor.
+                query_is_cjk = cjk_ratio(query.text) >= 0.5
+                note_tokens = self._note_token_totals(connection, generation)
+                semantic, gates = self._apply_semantic_gates(
+                    semantic, query_is_cjk=query_is_cjk, note_tokens=note_tokens
+                )
+            hits = self._fuse(lexical, semantic, scope, query, note_bodies)
             reason = (
                 "explicit_prefixes"
                 if query.prefixes
@@ -213,8 +275,15 @@ class Searcher:
                 return False
             if zone is Zone.GENERATED:
                 # Generated aggregates (audit, candidates, index-of-index) are
-                # never answers; they exist so a caller can find them by name.
-                return bool(prefixes) or query.include_archive
+                # never answers, and the index never writes rows for them
+                # (policy: IndexDecision.SKIP). This branch used to admit them
+                # on any explicit prefix or include_archive — a scope verdict
+                # with no candidates behind it, so a caller naming the note
+                # got a silent zero while the scope claimed to have allowed it
+                # (the same defect shape the archive branch below fixed for
+                # 98_Archive rows). Scope now matches index capability; find a
+                # generated note by name through note_read / note_list.
+                return False
             if zone is Zone.ARCHIVE:
                 # Folded comparison: `include_archive` used to be a lie because
                 # the indexer never wrote archive rows at all, and a raw
@@ -234,77 +303,124 @@ class Searcher:
         text: str,
         tokens: list[str],
         allowed,
+        *,
+        note_bodies: dict[str, int],
+        generation: int = 0,
     ) -> list[dict]:
         placeholders = ",".join("?" for _ in tokens)
-        rows = connection.execute(
-            "SELECT p.chunk_id, p.term, p.tf, c.path, c.heading, c.title, c.content,"
-            " c.token_count, c.body_chars, d.content_hash, d.updated_at"
-            " FROM postings p"
-            " JOIN chunks c ON c.id = p.chunk_id AND c.active = 1"
-            " JOIN documents d ON d.path = c.path AND d.active = 1"
-            f" WHERE p.term IN ({placeholders})",
+        # Two bounded fetches instead of a per-posting three-table join.
+        # Phase 1 reads one tiny row per (chunk, term) posting — the join it
+        # replaces repeated every chunk and document B-tree lookup, and their
+        # columns, once per matching term. Phase 2 (below) reads each matched
+        # chunk's row exactly once, content included. Both stay placeholder-
+        # only with bound parameters.
+        postings_rows = connection.execute(
+            "SELECT chunk_id, term, tf FROM postings"
+            f" WHERE term IN ({placeholders})",
             tuple(tokens),
         ).fetchall()
-        if not rows:
+        if not postings_rows:
             return []
 
-        # N counts *active* documents only. Counting retired chunks inflated it
-        # and skewed idf toward zero on vaults with churn.
-        document_count = int(
-            connection.execute(
-                "SELECT COUNT(DISTINCT c.path) AS n FROM chunks c"
-                " JOIN documents d ON d.path = c.path AND d.active = 1"
-                " WHERE c.active = 1"
-            ).fetchone()["n"]
-        ) or 1
+        # One row per matched chunk, every column the scorer and the excerpt
+        # need, exactly once. The subquery mirrors phase 1's postings filter,
+        # so the chunk set is determined in SQL — no id round trip through
+        # Python and no parameter-count bound on vault size. The active
+        # filters live here rather than in phase 1: a posting whose chunk or
+        # document is retired drops out of this join, and phase 1 rows
+        # without a chunk below are skipped for scoring *and* for df — the
+        # same rows the old per-posting join excluded. (A chunk retired by a
+        # rebuild committing between the two statements drops out the same
+        # way.)
+        chunk_rows = connection.execute(
+            "SELECT c.id, c.path, c.ordinal, c.heading, c.title, c.token_count,"
+            " c.body_chars, c.content, d.content_hash, d.updated_at"
+            " FROM chunks c"
+            " JOIN documents d ON d.path = c.path AND d.active = 1"
+            " WHERE c.active = 1 AND c.id IN"
+            f" (SELECT chunk_id FROM postings WHERE term IN ({placeholders}))",
+            tuple(tokens),
+        ).fetchall()
+        chunk_by_id = {chunk_row["id"]: chunk_row for chunk_row in chunk_rows}
+        if not chunk_by_id:
+            return []
+
+        # The old per-posting join delivered its rows note-major — (path,
+        # chunk ordinal, IN-list position), verified empirically against the
+        # join it replaces — and downstream behavior is order-sensitive in
+        # three quiet ways: which chunk's heading feeds the phrase-rescue
+        # struct, which chunk's content becomes the excerpt, and the
+        # floating-point summation order of the BM25 accumulation. Phase 1's
+        # index scan is term-major instead, so the old order is restored
+        # here, explicitly, before anything consumes these rows.
+        token_position = {token: position for position, token in enumerate(tokens)}
+        ordered_postings = sorted(
+            (
+                row
+                for row in postings_rows
+                if row["chunk_id"] in chunk_by_id
+            ),
+            key=lambda row: (
+                chunk_by_id[row["chunk_id"]]["path"],
+                chunk_by_id[row["chunk_id"]]["ordinal"],
+                token_position[row["term"]],
+            ),
+        )
+
+        # N counts *active* documents only (counting retired chunks inflated it
+        # and skewed idf toward zero on vaults with churn), and length
+        # normalization uses real prose only (file stubs are a handful of tokens
+        # each and otherwise crush the average toward zero). Both are functions
+        # of the index alone — see _corpus_stats for the index-state-keyed
+        # cache that keeps them off the per-query SQL path. search() primed the
+        # cache via _note_bodies before this call, so this is normally a hit.
+        document_count, average_body, _note_bodies_map, _note_tokens_map = (
+            self._corpus_stats(connection, generation)
+        )
         # df is the number of distinct *documents* containing the term, not the
         # number of posting rows. A note split into k matching chunks inflated df
         # by k; once df exceeded N the Robertson-Sparck Jones idf went negative and
         # the most-relevant multi-chunk note sank below single-chunk noise.
-        document_frequency: dict[str, int] = {}
-        token_set = set(tokens)
-        df_rows = connection.execute(
-            "SELECT DISTINCT p.term, c.path FROM postings p"
-            " JOIN chunks c ON c.id = p.chunk_id AND c.active = 1"
-            " JOIN documents d ON d.path = c.path AND d.active = 1"
-            f" WHERE p.term IN ({placeholders})",
-            tuple(tokens),
-        ).fetchall()
-        for row in df_rows:
-            if row["term"] in token_set:
-                document_frequency[row["term"]] = document_frequency.get(row["term"], 0) + 1
-
-        # Length normalization uses real prose only: file stubs are a handful of
-        # tokens each and otherwise crush the average toward zero.
-        prose = [
-            row
-            for row in connection.execute(
-                "SELECT body_chars FROM chunks WHERE active = 1"
-            ).fetchall()
-            if row["body_chars"] > 0
-        ]
-        average_body = max(
-            1.0,
-            sum(row["body_chars"] for row in prose) / max(len(prose), 1),
-        )
+        # The distinct (term, path) pairs are derivable from the two fetches
+        # above — this used to be a second ``SELECT DISTINCT p.term, c.path``
+        # over a three-table join — with chunk_by_id membership applying the
+        # active filter, because chunk → path is a function.
+        documents_by_term: dict[str, set[str]] = {}
+        for row in ordered_postings:
+            documents_by_term.setdefault(row["term"], set()).add(
+                chunk_by_id[row["chunk_id"]]["path"]
+            )
+        document_frequency = {
+            term: len(paths) for term, paths in documents_by_term.items()
+        }
 
         # A note's own title is usually stored with hyphens while a user retypes it
         # with punctuation ("（", "·", spaces). Comparing raw substrings misses
         # exactly the queries that name the note most precisely, so the phrase
-        # test runs on a punctuation-free form of both sides.
-        def phrase_key(value: str) -> str:
-            return "".join(character for character in value.lower() if character.isalnum())
-
+        # test runs on a punctuation-free form of both sides (module-level
+        # ``phrase_key``).
         # Stub detection must look at the *note*, not the matched section: the
         # production attractor was a persona file that is empty everywhere. A
         # substantive note with one small section (「背景」 at 61 chars) is not
         # a stub, but the chunk-level test halved its won rank anyway.
-        note_bodies = self._note_bodies(connection)
+        # note_bodies is computed once per search and passed in (search() also
+        # hands the same map to _fuse); computing it here too scanned the whole
+        # chunks table twice per query for identical data.
         full_key = phrase_key(text)
+        # A wrapper-stripped core earns the phrase rescue only if it is long
+        # enough to be a *name* rather than a stopword fragment — and "long
+        # enough" is script-dependent. Four Latin characters are still noise
+        # territory ("the", "ab"), but two hanzi already form a word and
+        # three a complete note title. The fixed ≥4 bar silently excluded
+        # every 2–3 character Chinese title: "what does my note say about
+        # 观察点" lost rank-1 to a longer note that merely mentions the title
+        # (0.0159) while the stub-penalized title holder sat at 0.0082 with
+        # no rescue available to it.
         core_keys = [
             phrase_key(core)
             for core in query_cores(text)
-            if core != text and len(phrase_key(core)) >= 4
+            if core != text
+            and len(phrase_key(core)) >= (2 if cjk_ratio(core) > 0 else 4)
         ]
         # Per-document identity fields: the H1 title and the file stem — what
         # the user *named*, not what a section happens to discuss. A long
@@ -313,43 +429,81 @@ class Searcher:
         # pattern driving this split: a cross-referencing note won 6 of 11
         # lost cases by accumulating per-chunk BM25 while the title-holder
         # failed the old body-only phrase test.
+        # ``allowed`` walks the zone policy per note; called once per posting
+        # row it re-ran the same walk thousands of times per query for a few
+        # hundred distinct notes. It is pure in the note path (``prefixes`` and
+        # ``include_archive`` are fixed for this call), so one verdict per note
+        # is enough.
+        verdicts: dict[str, bool] = {}
         best: dict[str, dict] = {}
-        for row in rows:
-            if not allowed(row["path"]):
+
+        for row in ordered_postings:
+            chunk_row = chunk_by_id[row["chunk_id"]]
+            note = chunk_row["path"]
+            if note not in verdicts:
+                verdicts[note] = allowed(note)
+            if not verdicts[note]:
                 continue
             term = row["term"]
             frequency = int(row["tf"])
             df = max(1, document_frequency.get(term, 1))
-            idf = np.log(1 + (document_count - df + 0.5) / (df + 0.5))
-            length_ratio = row["body_chars"] / average_body
+            # math.log, not numpy: a base install (no semantic extra) must be
+            # able to answer every lexical query, and this loop is the hottest
+            # line in it. numpy buys nothing here — the argument is a scalar.
+            idf = math.log(1 + (document_count - df + 0.5) / (df + 0.5))
+            length_ratio = chunk_row["body_chars"] / average_body
             score = idf * (
                 frequency * (BM25_K1 + 1)
             ) / (frequency + BM25_K1 * (1 - BM25_B + BM25_B * length_ratio))
-            entry = best.get(row["path"])
+            entry = best.get(note)
             if entry is None:
                 entry = {
-                    "note": row["path"],
-                    "heading": row["heading"],
-                    "content": row["content"],
-                    "content_hash": row["content_hash"],
-                    "updated_at": row["updated_at"],
-                    "token_count": int(row["token_count"]),
-                    "body_chars": int(row["body_chars"]),
+                    "note": note,
+                    "heading": chunk_row["heading"],
+                    "chunks": [],
+                    "chunk_seen": set(),
+                    "token_count": int(chunk_row["token_count"]),
+                    "body_chars": int(chunk_row["body_chars"]),
                     "lexical": 0.0,
                     "matched": set(),
                     "struct": {
-                        phrase_key(row["title"]),
-                        phrase_key(Path(row["path"]).stem),
-                        phrase_key(row["heading"] or ""),
+                        phrase_key(chunk_row["title"]),
+                        phrase_key(Path(note).stem),
+                        phrase_key(chunk_row["heading"] or ""),
                     },
                     "bodies": [],
                     "note_body": 0,
                 }
-                best[row["path"]] = entry
+                best[note] = entry
             entry["lexical"] += float(score)
             entry["matched"].add(term)
-            entry["bodies"].append(row["content"])
-            entry["note_body"] = note_bodies.get(row["path"], entry["body_chars"])
+            if row["chunk_id"] not in entry["chunk_seen"]:
+                entry["chunk_seen"].add(row["chunk_id"])
+                entry["chunks"].append(row["chunk_id"])
+            entry["note_body"] = note_bodies.get(note, entry["body_chars"])
+
+        if not best:
+            return []
+
+        # The first-seen chunk supplies the excerpt fields — the posting row
+        # that created the entry named the same chunk the old join's first
+        # row carried; ``bodies`` holds each matched chunk exactly once.
+        # Every chunk recorded here came out of chunk_by_id, so ``first is
+        # None`` cannot happen; the guard stays because the guard is free.
+        for entry in best.values():
+            first = None
+            bodies: list[str] = []
+            for chunk_id in entry["chunks"]:
+                chunk_row = chunk_by_id.get(chunk_id)
+                if chunk_row is None:
+                    continue
+                if first is None:
+                    first = chunk_row
+                bodies.append(chunk_row["content"])
+            entry["content"] = first["content"] if first is not None else ""
+            entry["content_hash"] = first["content_hash"] if first is not None else None
+            entry["updated_at"] = first["updated_at"] if first is not None else None
+            entry["bodies"] = bodies
 
         for entry in best.values():
             # BM25 is length-normalized, so a whole-title query against a long
@@ -380,14 +534,91 @@ class Searcher:
 
     # ---------- semantic ----------
 
-    def _note_bodies(self, connection: sqlite3.Connection) -> dict[str, int]:
-        return {
-            row["path"]: int(row["n"])
+    def _corpus_stats(
+        self, connection: sqlite3.Connection, generation: int | None = None
+    ) -> tuple[int, float, dict[str, int], dict[str, int]]:
+        """One per-index-state snapshot of the query-independent corpus
+        numbers: (active document count, prose length average, per-note body
+        sizes, per-note token totals).
+
+        N counts *active* documents only — counting retired chunks inflated it
+        and skewed idf toward zero on vaults with churn. Length normalization
+        uses real prose only: file stubs are a handful of tokens each and
+        otherwise crush the average toward zero. The per-note body sizes feed
+        stub detection; the per-note token totals feed the semantic gate's
+        note-granularity substance test — both come out of the same single
+        GROUP BY scan. Together these were three whole-chunks-table scans on
+        every query. ``generation`` participates in the cache key (None
+        recomputes, for callers with no generation at hand); see __init__ for
+        why schema_version rides along. All four values populate in one shot
+        so a half-filled cache for the current state can never be mistaken
+        for a complete one.
+        """
+        key = None
+        if generation is not None:
+            key = (
+                connection.execute("PRAGMA schema_version").fetchone()[0],
+                generation,
+            )
+            if self._stats_cache.get("key") == key:
+                stats = self._stats_cache
+                return (
+                    stats["document_count"],
+                    stats["average_body"],
+                    stats["note_bodies"],
+                    stats["note_tokens"],
+                )
+        document_count = int(
+            connection.execute(
+                "SELECT COUNT(DISTINCT c.path) AS n FROM chunks c"
+                " JOIN documents d ON d.path = c.path AND d.active = 1"
+                " WHERE c.active = 1"
+            ).fetchone()["n"]
+        ) or 1
+        prose_row = connection.execute(
+            "SELECT COUNT(body_chars) AS n, SUM(body_chars) AS total"
+            " FROM chunks WHERE active = 1 AND body_chars > 0"
+        ).fetchone()
+        average_body = max(
+            1.0,
+            int(prose_row["total"] or 0) / max(int(prose_row["n"] or 0), 1),
+        )
+        per_note = {
+            row["path"]: (int(row["body"]), int(row["tokens"]))
             for row in connection.execute(
-                "SELECT path, SUM(body_chars) AS n FROM chunks"
-                " WHERE active = 1 GROUP BY path"
+                "SELECT path, SUM(body_chars) AS body, SUM(token_count) AS tokens"
+                " FROM chunks WHERE active = 1 GROUP BY path"
             ).fetchall()
         }
+        note_bodies = {path: body for path, (body, _tokens) in per_note.items()}
+        note_tokens = {path: tokens for path, (_body, tokens) in per_note.items()}
+        if generation is not None:
+            self._stats_cache = {
+                "key": key,
+                "document_count": document_count,
+                "average_body": average_body,
+                "note_bodies": note_bodies,
+                "note_tokens": note_tokens,
+            }
+        return document_count, average_body, note_bodies, note_tokens
+
+    def _note_bodies(
+        self, connection: sqlite3.Connection, generation: int | None = None
+    ) -> dict[str, int]:
+        """Per-note total body size over active chunks (third of the snapshot)."""
+        return self._corpus_stats(connection, generation)[2]
+
+    def _note_token_totals(
+        self, connection: sqlite3.Connection, generation: int | None = None
+    ) -> dict[str, int]:
+        """Per-note total distinct tokens over active chunks (fourth of the
+        snapshot).
+
+        The semantic minimum-token gate measures *substance*, and a note split
+        into short sections (a checklist, a table) is substantive as a whole
+        while every one of its chunks is under the bar. Rides the same cached
+        snapshot as the body sizes — no extra scan."""
+        return self._corpus_stats(connection, generation)[3]
 
     def _generation(self, connection: sqlite3.Connection) -> int:
         row = connection.execute(
@@ -396,7 +627,21 @@ class Searcher:
         return int(row["value"]) if row else 0
 
     def _load_vectors(self, connection: sqlite3.Connection, generation: int) -> None:
-        if self._cache["generation"] == generation:
+        import numpy as np
+
+        # Same key discipline as _stats_cache: generation alone is not
+        # monotonic — initialize(force=True) drops the meta table (schema.py)
+        # and the counter restarts at 1, so a force rebuild landing on the
+        # same number would keep a long-lived Searcher on the previous
+        # index's vectors, or on matrix=None cached from a lexical-only era,
+        # silently disabling the semantic channel. Every force rebuild runs
+        # DDL, which bumps schema_version; every incremental rebuild bumps
+        # generation; neither bumps on a read.
+        key = (
+            connection.execute("PRAGMA schema_version").fetchone()[0],
+            generation,
+        )
+        if self._cache.get("key") == key:
             return
         rows = connection.execute(
             "SELECT e.chunk_id, e.dim, e.vector, c.path"
@@ -414,7 +659,7 @@ class Searcher:
             vectors.append(vector)
         matrix = np.vstack(vectors) if vectors else None
         self._cache = {
-            "generation": generation,
+            "key": key,
             "matrix": matrix,
             "ids": ids,
             "paths": paths,
@@ -427,6 +672,8 @@ class Searcher:
         text: str,
         allowed,
     ) -> list[dict]:
+        import numpy as np
+
         if isinstance(self.embedder, LexicalOnlyEmbedder):
             return []
         self._load_vectors(connection, generation)
@@ -441,51 +688,132 @@ class Searcher:
             return []
         similarities = matrix @ query_vector
         order = np.argsort(-similarities)
-        meta = {
-            row["id"]: row
-            for row in connection.execute(
-                "SELECT id, path, heading, content, token_count, body_chars"
-                " FROM chunks WHERE active = 1"
-            ).fetchall()
-        }
-        results: list[dict] = []
+        # id -> path comes from the vector cache itself, which loaded both in
+        # parallel from the same active-chunk join: the old first phase ran a
+        # second query reading (id, path) for the *whole* active table on
+        # every query — O(vault) per search — while at most CANDIDATE_LIMIT
+        # notes can survive the loop below. Only `order` can index the cache,
+        # so the mapping is exact for every chunk this loop can touch.
+        paths_by_chunk = dict(zip(self._cache["ids"], self._cache["paths"], strict=True))
+        selected: list[tuple[str, float]] = []
         seen: set[str] = set()
         for index in order:
             chunk_id = self._cache["ids"][int(index)]
-            row = meta.get(chunk_id)
-            if row is None or not allowed(row["path"]) or row["path"] in seen:
+            path = paths_by_chunk.get(chunk_id)
+            if path is None or not allowed(path) or path in seen:
                 continue
-            seen.add(row["path"])
+            seen.add(path)
+            selected.append((chunk_id, float(similarities[int(index)])))
+            if len(selected) >= CANDIDATE_LIMIT:
+                break
+        if not selected:
+            return []
+        # The heavy `content` column is fetched for the (at most
+        # CANDIDATE_LIMIT) selected chunks only — in one bounded IN (...)
+        # query, so both metadata phases scale with the answer, not the vault.
+        placeholders = ",".join("?" for _ in selected)
+        meta = {
+            row["id"]: row
+            for row in connection.execute(
+                "SELECT id, path, heading, title, content, token_count, body_chars"
+                f" FROM chunks WHERE id IN ({placeholders})",
+                tuple(chunk_id for chunk_id, _ in selected),
+            ).fetchall()
+        }
+        results: list[dict] = []
+        for rank, (chunk_id, similarity) in enumerate(selected):
+            row = meta.get(chunk_id)
+            if row is None:
+                continue
             results.append(
                 {
                     "note": row["path"],
                     "heading": row["heading"],
+                    "title": row["title"],
                     "content": row["content"],
                     "token_count": int(row["token_count"]),
                     "body_chars": int(row["body_chars"]),
-                    "semantic": float(similarities[int(index)]),
+                    "semantic": similarity,
+                    "semantic_rank": rank,
                 }
             )
-            if len(results) >= CANDIDATE_LIMIT:
-                break
-        for rank, entry in enumerate(results):
-            entry["semantic_rank"] = rank
         return results
 
-    def _apply_semantic_gates(self, semantic: list[dict]) -> tuple[list[dict], list[str]]:
+    def _apply_semantic_gates(
+        self,
+        semantic: list[dict],
+        *,
+        query_is_cjk: bool,
+        note_tokens: dict[str, int] | None = None,
+    ) -> tuple[list[dict], list[str]]:
+        """Two gates on semantic-only candidates, each with a measured reason.
+
+        * **Similarity floor, per language pair.** The single 0.55 floor was
+          calibrated on same-language pairs. A zh-tuned embedding model
+          (bge-small-zh-v1.5) systematically loses cosine across the zh/en
+          boundary: on the demo vault, every zero-overlap miss was a
+          cross-language pair, and one zh→en query's correct note sat at raw
+          semantic rank-1 with cos 0.532 — admitted by no channel, dropped by
+          a floor calibrated for a pair it is not. When the query and the
+          candidate sit on opposite sides of the CJK/Latin boundary, the
+          lower ``semantic_floor_cross`` applies instead. The measured
+          separation on the demo corpus: cross-language true positives at
+          0.4308–0.5323 vs same-query noise at ≤ 0.4099, so 0.42 splits them.
+          The note's *title* decides its side of the boundary, not the matched
+          chunk's text: a bilingual list note (鸟种清单's 常见种 section is
+          Latin binomials, cjk_ratio 0.16) is still a Chinese note, and a
+          chunk-level verdict would have floored the English query against it
+          as a same-language pair at the full 0.55.
+          The floor was measured against a *deeper* en→zh band too (true hits
+          at cos 0.3697–0.3985) and deliberately not extended down to meet
+          it: that band holds three-plus wrong same-corpus notes ahead of
+          every true hit, and both tested extensions (a direction-specific
+          0.36 floor, and a weighted semantic vote for lexically-mute
+          cross-language notes) admitted or promoted more noise than signal
+          — six rank-1 regressions, zero new hits, on the 43-case gate.
+        * **Minimum substance, at note granularity.** The gate exists to keep
+          near-empty persona placeholders (whose vectors hug the corpus
+          centroid) from out-ranking real notes on cosine alone. A note whose
+          sections are individually short — 设备清单: three chunks of 16–18
+          tokens — is substantive as a whole and was structurally blind: no
+          chunk could ever clear a per-chunk bar. The candidate passes when
+          its own chunk clears the bar **or** the note's chunks combined do;
+          a placeholder that is near-empty everywhere fails both.
+        """
         gates: list[str] = []
         kept: list[dict] = []
-        dropped_floor = dropped_tokens = 0
+        dropped_by_floor: dict[float, int] = {}
+        dropped_tokens = 0
         for entry in semantic:
-            if entry["semantic"] < self.semantic_floor:
-                dropped_floor += 1
+            # The note's title is its language identity; the matched chunk is
+            # one section of it and may be in the other script entirely (a
+            # species list, a code block). Notes without an H1 fall back to
+            # the section heading, then to the chunk's own text — each step
+            # is the best language proxy the row still carries.
+            identity = (
+                entry.get("title") or entry.get("heading") or entry["content"]
+            )
+            entry_is_cjk = cjk_ratio(identity) >= 0.5
+            floor = (
+                self.semantic_floor_cross
+                if query_is_cjk != entry_is_cjk
+                else self.semantic_floor
+            )
+            if entry["semantic"] < floor:
+                dropped_by_floor[floor] = dropped_by_floor.get(floor, 0) + 1
                 continue
-            if entry["token_count"] < self.semantic_min_tokens:
+            note_total = (note_tokens or {}).get(entry["note"], entry["token_count"])
+            if (
+                entry["token_count"] < self.semantic_min_tokens
+                and note_total < self.semantic_min_tokens
+            ):
                 dropped_tokens += 1
                 continue
             kept.append(entry)
-        if dropped_floor:
-            gates.append(f"semantic_floor>{self.semantic_floor}:dropped={dropped_floor}")
+        # One line per floor value actually applied, so a diagnostic reader
+        # can tell a same-language drop from a cross-language one.
+        for floor in sorted(dropped_by_floor):
+            gates.append(f"semantic_floor>{floor}:dropped={dropped_by_floor[floor]}")
         if dropped_tokens:
             gates.append(f"min_tokens>={self.semantic_min_tokens}:dropped={dropped_tokens}")
         return kept, gates
@@ -595,25 +923,3 @@ class Searcher:
         from .text import tokenize
 
         return tokenize(text)
-
-
-def search_index(
-    db_path: Path | str,
-    query: str,
-    *,
-    embedder: Embedder | None = None,
-    prefixes: tuple[str, ...] = (),
-    include_archive: bool = False,
-    limit: int = 8,
-    mode: str = "hybrid",
-) -> tuple[list[Hit], SearchDiagnostics]:
-    searcher = Searcher(db_path, embedder=embedder)
-    return searcher.search(
-        Query(
-            text=query,
-            prefixes=prefixes,
-            include_archive=include_archive,
-            limit=limit,
-            mode=mode,
-        )
-    )

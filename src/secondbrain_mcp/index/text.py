@@ -45,6 +45,52 @@ class Chunk:
     title-holder from the stored row, not just from its token set."""
 
 
+def _term_runs(text: str) -> list[str]:
+    """Script-run tokens with duplicates preserved, in order of appearance.
+
+    This is the counting half of :func:`tokenize`. Keeping it separate is what
+    makes real term frequencies possible: ``tokenize`` folds duplicates away
+    for query matching, but a chunk in which a term appears five times must
+    still score like it (a frequency of 1 for everything reduced the BM25 term
+    to a constant — the tf column was dead weight).
+    """
+    runs: list[str] = []
+    for term in TOKEN_PATTERN.findall(str(text).lower()):
+        if len(term) < 2:
+            continue
+        for run in SCRIPT_RUN_PATTERN.findall(term):
+            if len(run) < 2:
+                continue
+            runs.append(run)
+            # ``end-to-end`` as one term never matches the query ``end to
+            # end``; hyphen segments are indexed alongside the whole.
+            if "-" in run and not CJK_PATTERN.fullmatch(run):
+                for segment in run.split("-"):
+                    if len(segment) >= 2:
+                        runs.append(segment)
+            if CJK_PATTERN.fullmatch(run):
+                runs.extend(run[index : index + 2] for index in range(len(run) - 1))
+    return runs
+
+
+def cjk_ratio(text: str) -> float:
+    """Share of CJK characters among the text's script-bearing characters.
+
+    The semantic floor is calibrated per language pair (a zh-tuned embedding
+    model systematically loses cosine across the zh/en boundary), and "which
+    side of the boundary is this text on" is exactly this number: 1.0 for pure
+    Chinese, 0.0 for pure Latin, a meaningful mixture for the bilingual notes
+    a real vault holds. Digits, punctuation and whitespace carry no script
+    signal and count in neither the numerator nor the denominator, so a note
+    of numbers and identifiers alone is 0.0 (no CJK evidence) rather than an
+    accident of leftover characters.
+    """
+    cjk = sum(len(run) for run in CJK_PATTERN.findall(str(text)))
+    latin = len(re.findall(r"[A-Za-z]", str(text)))
+    total = cjk + latin
+    return cjk / total if total else 0.0
+
+
 def tokenize(text: str) -> list[str]:
     """Lower-case terms, then index per script run.
 
@@ -54,23 +100,7 @@ def tokenize(text: str) -> list[str]:
     runs) lets such a query hit both ``watering`` and ``内容``. Queries that
     wrap a note's English title in Chinese filler are the most common shape in
     a bilingual vault, so before this split they were lexically dead."""
-    tokens: set[str] = set()
-    for term in TOKEN_PATTERN.findall(str(text).lower()):
-        if len(term) < 2:
-            continue
-        for run in SCRIPT_RUN_PATTERN.findall(term):
-            if len(run) < 2:
-                continue
-            tokens.add(run)
-            # ``end-to-end`` as one term never matches the query ``end to
-            # end``; hyphen segments are indexed alongside the whole.
-            if "-" in run and not CJK_PATTERN.fullmatch(run):
-                for segment in run.split("-"):
-                    if len(segment) >= 2:
-                        tokens.add(segment)
-            if CJK_PATTERN.fullmatch(run):
-                tokens.update(run[index : index + 2] for index in range(len(run) - 1))
-    return sorted(tokens)
+    return sorted(set(_term_runs(text)))
 
 
 def term_frequencies(tokens: list[str]) -> dict[str, int]:
@@ -122,8 +152,14 @@ def chunk_note(content: str, *, max_chars: int = 1800, filename: str = "") -> li
             return
         context = "\n".join(part for part in (document_title, heading) if part)
         surface = f"{context}\n{text}"
-        tokens = tuple(sorted(set(tokenize(surface)) | set(file_terms)))
-        frequencies = tuple(term_frequencies(tokens).items())
+        # Frequencies come from the duplicate-preserving run sequence, so a
+        # term repeated inside the chunk gets a real tf in the postings; the
+        # filename terms join the token set the way they always did.
+        counts = term_frequencies(_term_runs(surface))
+        for term in file_terms:
+            counts.setdefault(term, 1)
+        tokens = tuple(sorted(counts))
+        frequencies = tuple(sorted(counts.items()))
         chunks.append(
             Chunk(
                 heading=heading,
@@ -160,7 +196,10 @@ def chunk_note(content: str, *, max_chars: int = 1800, filename: str = "") -> li
             line.strip() for line in content.splitlines() if line.strip()
         )
         if fallback:
-            tokens = tuple(sorted(set(tokenize(fallback)) | set(file_terms)))
+            counts = term_frequencies(_term_runs(fallback))
+            for term in file_terms:
+                counts.setdefault(term, 1)
+            tokens = tuple(sorted(counts))
             chunks.append(
                 Chunk(
                     heading=heading,
@@ -169,7 +208,7 @@ def chunk_note(content: str, *, max_chars: int = 1800, filename: str = "") -> li
                     token_count=len(tokens),
                     body_chars=len("".join(fallback.split())),
                     tokens=tokens,
-                    term_frequencies=tuple(term_frequencies(list(tokens)).items()),
+                    term_frequencies=tuple(sorted(counts.items())),
                     title=document_title,
                 )
             )

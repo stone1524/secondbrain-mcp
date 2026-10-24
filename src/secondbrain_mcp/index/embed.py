@@ -16,9 +16,17 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-import numpy as np
+if TYPE_CHECKING:  # annotations only; numpy stays an optional runtime dependency
+    import numpy as np
+
+# No module-level numpy import: this package sits on the stdio entry's import
+# path, and the declared dependency set makes numpy optional (the `semantic`
+# extra). A lexical-only install must be able to import — and therefore boot —
+# the gateway. Every function that touches numpy imports it locally; the only
+# call paths that reach them require a real embedding backend, which itself
+# depends on numpy.
 
 
 class EmbedderUnavailable(RuntimeError):
@@ -47,7 +55,9 @@ class Embedder(Protocol):
     def encode_query(self, text: str) -> np.ndarray: ...
 
 
-def _normalize(matrix: np.ndarray) -> np.ndarray:
+def _normalize(matrix):
+    import numpy as np
+
     norms = np.linalg.norm(matrix, axis=1, keepdims=True)
     norms[norms == 0] = 1.0
     return matrix / norms
@@ -79,6 +89,8 @@ class FastEmbedEmbedder:
         self._name = model_name
         # e5-family models require the query:/passage: prefixes; bge models do not.
         self._prefixes = model_name.lower().startswith(("intfloat/", "e5"))
+        import numpy as np
+
         sample = np.asarray(next(iter(self._model.embed(["dimension probe"]))))
         self._info = ModelInfo(
             name=model_name,
@@ -91,13 +103,17 @@ class FastEmbedEmbedder:
     def info(self) -> ModelInfo:
         return self._info
 
-    def encode_passages(self, texts: Sequence[str]) -> np.ndarray:
+    def encode_passages(self, texts: Sequence[str]):
+        import numpy as np
+
         payload = [f"passage: {text}" for text in texts] if self._prefixes else list(texts)
         if not payload:
             return np.zeros((0, self.info.dim), dtype=np.float32)
         return _normalize(np.asarray(list(self._model.embed(payload)), dtype=np.float32))
 
-    def encode_query(self, text: str) -> np.ndarray:
+    def encode_query(self, text: str):
+        import numpy as np
+
         payload = [f"query: {text}" if self._prefixes else text]
         # Callers multiply this against an (n_chunks, dim) matrix, so the query
         # must be 1-D; fastembed returns a (1, dim) batch even for one string.
@@ -116,14 +132,24 @@ class LexicalOnlyEmbedder:
     def info(self) -> ModelInfo:
         return self._info
 
-    def encode_passages(self, texts: Sequence[str]) -> np.ndarray:
+    def encode_passages(self, texts: Sequence[str]):
+        import numpy as np
+
         return np.zeros((0, 0), dtype=np.float32)
 
-    def encode_query(self, text: str) -> np.ndarray:
+    def encode_query(self, text: str):
+        import numpy as np
+
         return np.zeros((0,), dtype=np.float32)
 
 
-def build_embedder(model_name: str, *, enabled: bool, cache_dir: str | None = None) -> Embedder:
+def build_embedder(
+    model_name: str,
+    *,
+    enabled: bool,
+    cache_dir: str | None = None,
+    batch_size: int = 0,
+) -> Embedder:
     if not enabled:
         return LexicalOnlyEmbedder()
-    return FastEmbedEmbedder(model_name, cache_dir=cache_dir)
+    return FastEmbedEmbedder(model_name, cache_dir=cache_dir, batch_size=batch_size)

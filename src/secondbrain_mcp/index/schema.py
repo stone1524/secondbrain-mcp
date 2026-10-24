@@ -127,8 +127,14 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
     if stored is not None and int(stored) != SCHEMA_VERSION:
         connection.close()
         return initialize(db_path, force=True)
-    set_meta(connection, "schema_version", str(SCHEMA_VERSION))
-    connection.commit()
+    if stored != str(SCHEMA_VERSION):
+        # Write the stamp only when it is missing or stale: this function runs
+        # on *every* query (Searcher.search and status() both begin here), and
+        # an unconditional INSERT OR REPLACE + commit turned each read into a
+        # write transaction — WAL churn on every search, plus lock contention
+        # against a concurrent rebuild.
+        set_meta(connection, "schema_version", str(SCHEMA_VERSION))
+        connection.commit()
     return connection
 
 
@@ -149,6 +155,41 @@ def bump_generation(connection: sqlite3.Connection) -> int:
     generation = int(get_meta(connection, "generation") or 0) + 1
     set_meta(connection, "generation", str(generation))
     return generation
+
+
+def schema_is_current(db_path: Path | str) -> bool:
+    """Read-only probe: would opening this database with initialize() destroy data?
+
+    False means the file is missing, not a database, carries no version stamp,
+    or is stamped at a different version — any of which makes initialize() run
+    its DROP-and-recreate path. Detection deliberately avoids initialize() (and
+    any write): a checker that destroys what it checks is how an evaluation run
+    silently wiped the serving index. This is the same rule the registry's
+    staleness check follows, extracted for callers that must *refuse* rather
+    than rebuild — the eval harness has no business rebuilding the live index.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return False
+    try:
+        connection = connect(path)
+    except sqlite3.Error:
+        return False
+    try:
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "meta" not in tables or "documents" not in tables:
+            return False
+        stored = get_meta(connection, "schema_version")
+        return stored is not None and int(stored) == SCHEMA_VERSION
+    except (sqlite3.Error, ValueError):
+        return False
+    finally:
+        connection.close()
 
 
 def status(db_path: Path | str) -> dict:
