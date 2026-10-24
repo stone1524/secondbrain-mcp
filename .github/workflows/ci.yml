@@ -24,15 +24,98 @@ jobs:
         run: ruff check .
       - name: Test
         run: pytest -q
+      # eval/cases-dev.json is a *derived* artifact: it is regenerated from the
+      # vault by build_cases and must move when the vault or the scope policy
+      # does. It once lagged a policy change (a case still carried a paths
+      # narrowing for a zone that had become default scope), so CI regenerates
+      # it and diffs against the committed file — drift fails the build.
+      - name: Committed eval cases match the vault and policy
+        run: |
+          python -m secondbrain_mcp.eval.build_cases --vault demo-vault --out eval/cases-dev.check.json
+          git diff --exit-code --no-index eval/cases-dev.json eval/cases-dev.check.json
       # The retrieval gates used to run nowhere: CI stopped at pytest, the
       # health check never touched eval/, so a change that broke recall or
       # leaked the private zone into the index merged green. The demo vault is
       # synthetic and self-contained, so this needs no model cache — the gates
       # run lexical-only, and the semantic gate reports as not-applicable
       # rather than passing silently.
+      #
+      # Explicitly uncovered here (and therefore NOT implied by a green CI
+      # run): the semantic gate (`semantic_rank1_wins >= 1`), the embedding
+      # backend itself, and null-vector coverage under a real embedder. CI has
+      # no model cache, so `--semantic` never runs in this job; a change that
+      # breaks only the vector channel can still merge green here. The
+      # semantic-eval job below runs those gates with a cached model —
+      # non-blocking, so a green `test` job alone still does not imply them.
       - name: Build the demo index
         run: python -m secondbrain_mcp.adapters.cli --vault demo-vault index
       - name: Retrieval gates
         run: python -m secondbrain_mcp.eval.run --cases eval/cases-dev.json --report eval-report.json
       - name: Deployment contract
         run: python -m secondbrain_mcp.adapters.healthcheck
+
+  # The same retrieval gates as above, but with the embedding backend enabled
+  # (`--semantic`), so `semantic_rank1_wins>=1` and `null_embedding_chunks==0`
+  # are measured under a real embedder instead of reported not-applicable.
+  # Non-blocking by design (continue-on-error): a cache miss downloads a
+  # ~100MB ONNX model from the fastembed host, and that flakiness must not
+  # gate merges — the lexical gates in `test` stay the blocking contract; a
+  # vector-channel regression shows as a red-but-optional check run.
+  semantic-eval:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 20
+    env:
+      # SB_RAG_MODEL_CACHE steers both the index build (mcp_stdio) and the
+      # eval run (eval.run) to the same cached directory. Keep SB_RAG_MODEL
+      # and the cache key below in sync: a model swap that changes one but
+      # not the other silently reuses the wrong cache.
+      SB_RAG_SEMANTIC: "1"
+      SB_RAG_MODEL: BAAI/bge-small-zh-v1.5
+      SB_RAG_MODEL_CACHE: ${{ github.workspace }}/.model-cache
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Cache the fastembed model directory
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.model-cache
+          key: fastembed-${{ runner.os }}-BAAI_bge-small-zh-v1.5
+      - name: Install dev and semantic dependencies
+        run: pip install -e ".[dev,semantic]"
+      - name: Build the demo index with the embedding backend
+        run: python -m secondbrain_mcp.adapters.cli --vault demo-vault index
+      - name: Semantic retrieval gates
+        run: python -m secondbrain_mcp.eval.run --cases eval/cases-dev.json --report eval-report-semantic.json --semantic
+
+  # Dependency advisories, non-blocking by design (continue-on-error): the
+  # threat model treats pip-audit output as triage input, not a merge gate —
+  # upgrades are owner decisions (e.g. the `mcp>=2,<3` pin in pyproject.toml),
+  # and an advisory that lands overnight must not block an unrelated fix.
+  # Scope caveat: this job audits the *freshly resolved* dependency set that
+  # CI installs from pyproject (dev+semantic extras) — it does NOT see the
+  # serving venv's exact pinned contents; that venv is audited out-of-band
+  # and the latest result is recorded in docs/threat-model.md. `pip list` is
+  # exported *before* pip-audit is installed, so the audited set is exactly
+  # the project's dependencies and not pip-audit's own. `-f columns` pins the
+  # output format so logs stay readable; exit code 1 (vulnerabilities found)
+  # is expected and non-fatal here.
+  dep-audit:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dev and semantic dependencies
+        run: pip install -e ".[dev,semantic]"
+      - name: Export the resolved environment as a pinned list
+        run: pip list --format=freeze --local | grep -v '^secondbrain-mcp==' > dep-audit-requirements.txt
+      - name: pip-audit the pinned list
+        run: |
+          pip install pip-audit
+          pip-audit -r dep-audit-requirements.txt --no-deps -f columns

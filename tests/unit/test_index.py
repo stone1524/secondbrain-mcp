@@ -251,6 +251,40 @@ def test_deleted_note_is_deactivated(tmp_path: Path) -> None:
     assert "00_Inbox/Conversations/2026-09-19-planning.md" not in rows
 
 
+def test_vanish_between_read_and_stat_counts_vanished_not_crash(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The nightly archiver can move a file between _write_one's read_bytes and
+    its stat() — two independent system calls with a real window between them.
+    The stat was unprotected, so the FileNotFoundError escaped to rebuild()'s
+    rollback and discarded every completed write of the run (embedding cost
+    included). The write path must treat it exactly like the scan-side vanish:
+    count it and let the next run pick the file up at its new location."""
+    vault, db, _ = build(tmp_path)
+    target_rel = "00_Inbox/Conversations/2026-09-19-planning.md"
+    (vault / target_rel).write_text(
+        "# Planning notes\n\nchanged so the hash forces a rewrite\n", encoding="utf-8"
+    )
+    real_stat = Path.stat
+
+    def racing_stat(self, *args, **kwargs):
+        if self.name == "2026-09-19-planning.md":
+            raise FileNotFoundError(2, "moved between read and stat")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", racing_stat)
+    report = Indexer(vault, db).rebuild()
+    monkeypatch.undo()
+    assert report.vanished == 1, "the raced file is a vanish, not a crash"
+    # The run commits: the other documents keep their indexed rows instead of
+    # being rolled back wholesale.
+    rows = {row["path"] for row in _documents(db)}
+    assert "40_Persona/Preferences/monthly-review.md" in rows
+    # And once the race is gone, a plain rebuild finishes the pending write.
+    settled = Indexer(vault, db).rebuild()
+    assert settled.indexed == 1
+
+
 # ---------- retrieval ----------
 
 
@@ -441,6 +475,46 @@ def test_archive_is_reachable_only_when_asked(tmp_path: Path) -> None:
     assert all("95_Private" not in hit.note.lower() for hit in asked_hits)
 
 
+def test_generated_zone_scope_matches_index_capability(tmp_path: Path) -> None:
+    """The scope layer used to admit generated aggregates on any explicit
+    prefix (and on include_archive) while the index never writes rows for
+    them — a scope verdict with no candidates behind it, so a caller naming
+    40_Persona/Model/audit.md got a silent zero-hit answer while the scope
+    claimed to have allowed it. The same defect shape the archive fix closed
+    for 98_Archive rows; here scope now matches index capability: generated
+    notes are never retrievable, and the notes next to them still are."""
+    vault = tmp_path / "vault"
+    (vault / "40_Persona/Model").mkdir(parents=True)
+    (vault / "10_Notes").mkdir()
+    (vault / "40_Persona/Model/audit.md").write_text(
+        "# audit\n\nzzuniqmarker\n", encoding="utf-8"
+    )
+    (vault / "10_Notes/real.md").write_text(
+        "# real\n\nzzuniqmarker in a real note\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db, include_archive=True)  # no flag combination writes generated rows
+    searcher = Searcher(db)
+
+    # A prefix naming the generated note honestly yields nothing (nothing
+    # indexed lives under it)...
+    hits, _ = searcher.search(Query(text="zzuniqmarker", prefixes=("40_Persona/Model",)))
+    assert hits == []
+    # ...include_archive was a dead arm for this zone and stays empty...
+    hits, _ = searcher.search(Query(text="zzuniqmarker", include_archive=True))
+    assert [hit.note for hit in hits] == ["10_Notes/real.md"]
+    # ...and a prefix that does cover real notes still answers, generated
+    # content excluded.
+    hits, _ = searcher.search(Query(text="zzuniqmarker", prefixes=("10_Notes",)))
+    assert [hit.note for hit in hits] == ["10_Notes/real.md"]
+
+    # The scope verdict itself no longer claims to admit the zone.
+    allowed = searcher._scope(Query(text="x", prefixes=("40_Persona/Model",)))
+    assert allowed("40_Persona/Model/audit.md") is False
+    allowed_flag = searcher._scope(Query(text="x", include_archive=True))
+    assert allowed_flag("30_Resources/FileIndex/auto-knowledge-index.md") is False
+
+
 def test_private_content_is_never_returned(tmp_path: Path) -> None:
     _, db, _ = build(tmp_path)
     searcher = Searcher(db)
@@ -475,3 +549,156 @@ def test_empty_query_returns_nothing(tmp_path: Path) -> None:
     hits, diagnostics = Searcher(db).search(Query(text="  "))
     assert hits == []
     assert diagnostics.scope_reason == "empty_query"
+
+
+# ---------- regression: fixes from the v0.2 review ----------
+
+
+def test_chunk_term_frequencies_count_repeats() -> None:
+    """tokenize deduplicates, and chunk frequencies were computed from that
+    deduplicated set — every tf in the postings table was 1 and the BM25
+    frequency term was dead code. A repeated term must now out-count a single
+    occurrence."""
+    from secondbrain_mcp.index.text import _term_runs
+
+    chunks = chunk_note("# Freq\n\ndog cat dog cat dog\n")
+    assert chunks
+    frequencies = dict(chunks[0].term_frequencies)
+    assert frequencies["dog"] == 3
+    assert frequencies["cat"] == 2
+    assert set(frequencies) == set(chunks[0].tokens)
+    # tokenize itself still deduplicates (query side)
+    assert tokenize("dog cat dog") == ["cat", "dog"]
+    assert len(_term_runs("dog cat dog")) == 3
+
+
+def test_postings_carry_real_term_frequencies(tmp_path: Path) -> None:
+    import sqlite3
+
+    vault = tmp_path / "vault" / "10_Notes"
+    vault.mkdir(parents=True)
+    (vault / "freq.md").write_text(
+        "# 频率\n\nalpha beta alpha beta alpha gamma delta\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault.parent, db)
+    connection = sqlite3.connect(db)
+    try:
+        rows = connection.execute(
+            "SELECT term, tf FROM postings WHERE tf > 1"
+        ).fetchall()
+    finally:
+        connection.close()
+    assert ("alpha", 3) in rows
+    assert ("beta", 2) in rows
+
+
+def test_initialize_writes_nothing_when_the_stamp_is_current(tmp_path: Path) -> None:
+    """initialize() runs on every query; an unconditional INSERT OR REPLACE +
+    commit turned each read into a write transaction (WAL churn per search).
+    With the stamp current, the second initialize must write nothing."""
+    import sqlite3
+
+    import secondbrain_mcp.index.schema as schema_module
+    from secondbrain_mcp.index.schema import SCHEMA_VERSION, initialize
+
+    db = tmp_path / "index.db"
+    first = initialize(db)
+    first.close()
+
+    calls = {"count": 0}
+    real_set_meta = schema_module.set_meta
+
+    def counting_set_meta(connection, key, value):
+        calls["count"] += 1
+        return real_set_meta(connection, key, value)
+
+    schema_module.set_meta = counting_set_meta
+    try:
+        second = initialize(db)
+        second.close()
+        current_stamp_calls = calls["count"]
+        # Sanity: a fresh database still gets stamped exactly once.
+        fresh = tmp_path / "fresh.db"
+        connection = initialize(fresh)
+        connection.close()
+        fresh_calls = calls["count"]
+    finally:
+        schema_module.set_meta = real_set_meta
+
+    assert current_stamp_calls == 0, "a current stamp must not be rewritten"
+    assert fresh_calls == 1
+    probe = sqlite3.connect(fresh)
+    try:
+        row = probe.execute(
+            "SELECT value FROM meta WHERE key = ?",
+            ("schema_version",),
+        ).fetchone()
+    finally:
+        probe.close()
+    assert row[0] == str(SCHEMA_VERSION)
+
+
+def test_scan_does_not_hold_document_text_in_pending(tmp_path: Path) -> None:
+    """_scan collected every changed document's decoded text before writing
+    any of it — on a force rebuild, the whole vault in memory at once. The
+    pending plan now carries only the path and the indexing decision."""
+    from secondbrain_mcp.index.indexer import IndexReport
+    from secondbrain_mcp.index.schema import initialize
+
+    vault, db, _ = build(tmp_path)
+    indexer = Indexer(vault, db)
+    connection = initialize(db)
+    try:
+        report = IndexReport()
+        visited: set[str] = set()
+        pending = indexer._scan(connection, report, visited, force=True)
+        assert pending, "a force scan must plan work"
+        assert all(set(item) == {"rel", "decision"} for item in pending)
+    finally:
+        connection.close()
+    # And the write path still produces a working index end to end.
+    report = Indexer(vault, db).rebuild(force=True)
+    assert report.indexed > 0
+
+
+def test_search_scans_note_bodies_once_and_fetches_content_selectively(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Per query, the chunks table was scanned three times: _note_bodies twice,
+    and the semantic metadata query pulled every active chunk's full content
+    for at most 200 candidates. One body scan and an id-bound metadata fetch
+    now cover the same answer. Statements are captured with SQLite's trace
+    callback and matched by structure (table/column fragments, bound
+    placeholder count)."""
+    import sqlite3
+
+    _, db, _ = build(tmp_path, embedder=FakeEmbedder())
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+    searcher = Searcher(db, embedder=FakeEmbedder())
+    hits, _ = searcher.search(Query(text="每月 检视"))
+    assert hits
+
+    # One note-body aggregation per search, not one per consumer.
+    body_scans = [sql for sql in statements if "GROUP BY path" in sql]
+    assert len(body_scans) == 1, f"note_bodies must run once, saw {len(body_scans)}"
+    # The metadata fetch must be id-bounded: no statement may read the content
+    # column straight off the chunks table with only an activity filter (that
+    # was the whole-table pull). The two-phase fetch reads `WHERE id IN (...)`,
+    # and the light id/path map carries no content column. Statements arrive
+    # from the trace with bindings already expanded, so the shape is matched by
+    # table/filter fragments rather than placeholders.
+    full_content_scans = [
+        sql
+        for sql in statements
+        if " FROM chunks WHERE active" in sql and "content" in sql
+    ]
+    assert full_content_scans == [], full_content_scans

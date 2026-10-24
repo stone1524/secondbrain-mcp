@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 
 import pytest
 
-from secondbrain_mcp.core.audit import AuditLog
+from secondbrain_mcp.core.audit import AuditLog, audited
+from secondbrain_mcp.core.errors import GatewayError, HashConflict
 from secondbrain_mcp.core.locking import FileLock, LockConflictError
 from secondbrain_mcp.core.policy import (
     IndexDecision,
@@ -84,6 +86,36 @@ def test_generated_views_are_never_retrievable() -> None:
     assert index_decision("30_Resources/FileIndex/auto-knowledge-index.md") is IndexDecision.SKIP
 
 
+def test_archive_location_has_one_definition() -> None:
+    """The archive dirname used to be hardcoded in four places (zone rule,
+    scope vocabulary, the registry's SQL probe, the services' default). A
+    rename through SB_ARCHIVE_DIRNAME moved the archive on disk while the
+    policy kept classifying 98_archive — archived history fell out of the
+    zone rules and into default answers, silently. The literal now lives in
+    policy alone; every consumer derives from it."""
+    import dataclasses
+
+    from secondbrain_mcp.core.config import Settings
+    from secondbrain_mcp.core.policy import (
+        ARCHIVE_DIRNAME,
+        ARCHIVE_DIRNAME_KEY,
+        archive_scope_requested,
+    )
+    from secondbrain_mcp.services.archive import ArchiveService
+
+    def field_default(cls, name):
+        return next(field for field in dataclasses.fields(cls) if field.name == name).default
+
+    assert ARCHIVE_DIRNAME_KEY == ARCHIVE_DIRNAME.replace("\\", "/").strip("/").lower()
+    # The zone rule and the scope vocabulary classify by the same literal...
+    assert zone_of(f"{ARCHIVE_DIRNAME}/Review/old.md") is Zone.ARCHIVE
+    assert archive_scope_requested([f"{ARCHIVE_DIRNAME}/Review"]) is True
+    assert archive_scope_requested(["97_History"]) is False
+    # ...and the dataclass defaults carry the policy literal, not their own.
+    assert field_default(ArchiveService, "archive_dirname") == ARCHIVE_DIRNAME
+    assert field_default(Settings, "archive_dirname") == ARCHIVE_DIRNAME
+
+
 def test_fileindex_is_lexical_only() -> None:
     assert zone_of("30_Resources/FileIndex/stub.md") is Zone.LEXICAL_ONLY
     assert index_decision("30_Resources/FileIndex/stub.md") is IndexDecision.LEXICAL_ONLY
@@ -111,11 +143,55 @@ def test_notepath_containment_survives_case_variation(tmp_path: Path) -> None:
         note.assert_readable()
 
 
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "95_Private./x.md",  # the reported bypass: Win32 strips the dot on creation
+        "95_Private. /x.md",  # trailing dot *and* space
+        "95_Private /x.md",  # trailing space alone strips the same way
+        "10_Notes/note.md.",  # trailing dot on the file segment
+        "a./b.md",  # first segment
+        "95_Private./nested/deeper.md",  # the bypass at depth
+    ],
+)
+def test_notepath_rejects_segments_with_trailing_dots_or_spaces(
+    tmp_path: Path, spelling: str
+) -> None:
+    """Win32 strips trailing dots and spaces when a name is materialized, so
+    while 95_Private does not exist yet, "95_Private./x.md" parses as STANDARD,
+    passes the write check, and the eventual mkdir lands the file in the real
+    private directory. Such spellings are unaddressable — refuse them."""
+    with pytest.raises(VaultPathError):
+        NotePath.parse(tmp_path, spelling)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "40_Persona/Preferences/monthly-review.md",
+        "10_Notes/v1.2.notes.md",  # dots inside a segment are ordinary
+        "notes/a.b/c.md",
+        "10_Notes/my note.md",  # a space *inside* a segment is not stripped
+    ],
+)
+def test_notepath_still_accepts_ordinary_spellings(tmp_path: Path, spelling: str) -> None:
+    note = NotePath.parse(tmp_path, spelling)
+    assert note.rel == spelling
+
+
+def test_manifest_safety_rejects_trailing_dot_segments() -> None:
+    """The same Win32 hazard applies to crafted manifest entries: the restore
+    side door that checks manifest paths must not admit "95_Private./x.md"."""
+    assert NotePath.is_manifest_safe("95_Private./planted.md") is False
+    assert NotePath.is_manifest_safe("00_Inbox/Web/a.md ") is False
+    assert NotePath.is_manifest_safe("98_Archive/Review/a.md") is True
+
+
 def test_notepath_key_is_case_folded_but_rel_preserves_spelling(tmp_path: Path) -> None:
     note = NotePath.parse(tmp_path, "40_Persona/Model/Profile.md")
     assert note.rel == "40_Persona/Model/Profile.md"
     assert note.key == NotePath.fold("40_Persona/Model/Profile.md")
-    assert note.key == note.key.lower() if os.name == "nt" else True
+    assert note.key == note.key.lower()
 
 
 def test_manifest_path_validation_rejects_the_two_escape_shapes() -> None:
@@ -210,3 +286,238 @@ def test_audit_records_intent_and_outcome_separately(tmp_path: Path) -> None:
     assert [r["phase"] for r in records] == ["intent", "outcome"]
     assert records[1]["ok"] is False
     assert records[1]["error"] == "HASH_CONFLICT"
+
+
+def test_interleaved_writers_keep_the_chain_verifiable(tmp_path: Path) -> None:
+    """The deployment shape is one AuditLog per client process over one shared
+    log file. Each instance caching the last hash at construction forked the
+    chain on the first interleaved append, and every later record — genuine or
+    not — failed verify() forever. Appends now serialize on the file and chain
+    from the line actually last on disk."""
+    log_path = tmp_path / "audit.jsonl"
+    first = AuditLog(log_path, agent_label="a")
+    second = AuditLog(log_path, agent_label="b")
+    for index in range(6):
+        writer = first if index % 2 == 0 else second
+        writer.record("note_append", f"note-{index}.md", phase="outcome", ok=True)
+    ok, bad = AuditLog(log_path).verify()
+    assert ok is True, bad
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 6
+
+
+def test_threaded_records_on_one_instance_keep_the_chain(tmp_path: Path) -> None:
+    """Same-process concurrency: the MCP SDK runs handlers on a thread pool, so
+    one instance can be recording from several threads at once."""
+    log_path = tmp_path / "audit.jsonl"
+    log = AuditLog(log_path, agent_label="threads")
+
+    def hammer(thread_index: int) -> None:
+        for step in range(5):
+            log.record("note_append", f"t{thread_index}-{step}.md", phase="outcome", ok=True)
+
+    threads = [threading.Thread(target=hammer, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    ok, bad = AuditLog(log_path).verify()
+    assert ok is True, bad
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 40
+
+
+def test_chains_from_the_disk_tail_not_the_constructor_snapshot(tmp_path: Path) -> None:
+    """A second writer appends after this instance was constructed; the next
+    record must chain from the file's actual last line, not the stale value."""
+    log_path = tmp_path / "audit.jsonl"
+    first = AuditLog(log_path, agent_label="a")
+    first.record("note_read", "a.md", phase="outcome", ok=True)
+    outsider = AuditLog(log_path, agent_label="b")
+    outsider.record("note_read", "b.md", phase="outcome", ok=True)
+    first.record("note_read", "c.md", phase="outcome", ok=True)
+    ok, bad = AuditLog(log_path).verify()
+    assert ok is True, bad
+
+
+def test_read_last_hash_skips_a_torn_tail(tmp_path: Path) -> None:
+    """The backward tail read must conclude what the forward scan concluded:
+    the newest *complete* line supplies the hash, and a torn fragment after
+    it (an older, unfsynced writer died mid-append) is not part of the chain
+    yet."""
+    log_path = tmp_path / "audit.jsonl"
+    log = AuditLog(log_path, agent_label="torn")
+    log.record("note_append", "a.md", phase="outcome", ok=True)
+    complete_tail = log_path.read_bytes()
+    with log_path.open("ab") as stream:
+        stream.write(b'{"at": "torn", "operation": "note_append", "phase": "o')  # no newline
+
+    reopened = AuditLog(log_path)
+    expected = json.loads(complete_tail.splitlines()[-1])["hash"]
+    assert reopened._read_last_hash() == expected
+    # The constructor's snapshot and a fresh read agree; a torn-only log has
+    # no complete record and therefore chains from genesis.
+    torn_only = tmp_path / "torn-only.jsonl"
+    torn_only.write_bytes(b'{"partial": tru')
+    assert AuditLog(torn_only)._read_last_hash() == AuditLog.GENESIS
+
+
+def test_read_last_hash_handles_a_large_log(tmp_path: Path) -> None:
+    """The tail read is what keeps record() O(1) as the log grows; a long log
+    with blank padding lines must still resolve to the last real record."""
+    log_path = tmp_path / "audit.jsonl"
+    log = AuditLog(log_path, agent_label="big")
+    for index in range(50):
+        log.record("note_append", f"n{index}.md", phase="outcome", ok=True)
+    with log_path.open("ab") as stream:
+        stream.write(b"\n\n" + b" " * 100 + b"\n")  # blanks must be skipped
+    reopened = AuditLog(log_path)
+    lines = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    expected = json.loads(lines[-1])["hash"]  # the last real record; blanks are skipped
+    assert reopened._read_last_hash() == expected
+
+
+# ---------- audited(): the uniform intent/outcome framing ----------
+
+
+def test_audited_records_intent_then_successful_outcome(tmp_path: Path) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    with audited(log, "note_move", "a.md") as outcome:
+        outcome["destination"] = "b.md"
+    records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(r["operation"], r["phase"]) for r in records] == [
+        ("note_move", "intent"),
+        ("note_move", "outcome"),
+    ]
+    assert records[1]["ok"] is True
+    assert records[1]["destination"] == "b.md"
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected_code"),
+    [
+        (HashConflict(), "HASH_CONFLICT"),
+        (GatewayError("LOCK_BUSY", "busy"), "LOCK_BUSY"),
+        (LockConflictError("another agent"), "LOCK_BUSY"),
+        (ValueError("surprise"), "INTERNAL"),
+    ],
+)
+def test_audited_records_the_error_code_for_every_rejection(
+    tmp_path: Path, raised: Exception, expected_code: str
+) -> None:
+    log = AuditLog(tmp_path / "audit.jsonl")
+    with pytest.raises(type(raised)), audited(log, "note_append", "a.md"):
+        raise raised
+    records = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert records[0]["phase"] == "intent"
+    assert records[1]["phase"] == "outcome"
+    assert records[1]["ok"] is False
+    assert records[1]["error"] == expected_code
+
+
+def test_audited_outcome_failure_never_masks_the_original_error(tmp_path: Path) -> None:
+    """If the audit write itself fails while the body is already failing, the
+    caller must still see the body's error."""
+    log = AuditLog(tmp_path / "audit.jsonl")
+    calls = {"count": 0}
+
+    original_record = log.record
+
+    def flaky_record(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:  # the outcome write
+            raise LockConflictError("audit lock wedge")
+        return original_record(*args, **kwargs)
+
+    log.record = flaky_record  # type: ignore[method-assign]
+    with pytest.raises(HashConflict), audited(log, "note_append", "a.md"):
+        raise HashConflict()
+    assert calls["count"] == 2
+
+
+def test_audited_outcome_failure_propagates_on_the_success_path(tmp_path: Path) -> None:
+    """The other half of the outcome-failure rule: when the body succeeded, a
+    failing outcome write is itself a real failure and must reach the caller.
+    The previous `sys.exc_info()[0] is None` probe was evaluated inside the
+    handler, where exc_info is never None, so this arm was dead code and the
+    success path silently swallowed audit-write failures."""
+    log = AuditLog(tmp_path / "audit.jsonl")
+    calls = {"count": 0}
+
+    original_record = log.record
+
+    def flaky_record(*args, **kwargs):
+        calls["count"] += 1
+        if calls["count"] == 2:  # the outcome write
+            raise LockConflictError("audit lock wedge")
+        return original_record(*args, **kwargs)
+
+    log.record = flaky_record  # type: ignore[method-assign]
+    with pytest.raises(LockConflictError), audited(log, "note_move", "a.md"):
+        pass  # the body succeeds; only the outcome write fails
+    assert calls["count"] == 2
+
+
+def _can_symlink() -> bool:
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        target = Path(folder) / "t"
+        target.mkdir()
+        try:
+            (Path(folder) / "l").symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return False
+        return True
+
+
+@pytest.mark.skipif(
+    not _can_symlink(),
+    reason="creating symlinks needs developer mode or admin on Windows",
+)
+def test_notepath_escape_fallback_triggers_through_a_symlink(tmp_path: Path) -> None:
+    """The relative_to fallback ("Path escapes the vault"): a vault-internal
+    symlink that resolves outside the root is the one spelling the earlier
+    guards (absolute, drive-relative, trailing dots) let reach it — plain
+    ".." traversal is intercepted by the trailing-dot guard first."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "x.md").write_text("OUT", encoding="utf-8")
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "link").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(VaultPathError, match="escapes the vault"):
+        NotePath.parse(root, "link/x.md")
+
+
+@pytest.mark.skipif(
+    not _can_symlink(),
+    reason="creating symlinks needs developer mode or admin on Windows",
+)
+def test_notepath_refuses_a_symlink_that_resolves_to_the_vault_root(tmp_path: Path) -> None:
+    """The vault-root branch: a symlink pointing at the root itself resolves
+    to a zero-segment relative path, which is not a note."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "self").symlink_to(root, target_is_directory=True)
+    with pytest.raises(VaultPathError, match="vault root"):
+        NotePath.parse(root, "self")
+
+
+def test_scope_prefixes_with_an_empty_list_fall_back_to_default_scope() -> None:
+    """An explicitly empty prefix list is not an unrestricted ask: the default
+    scope decides, so archived history stays out and private is never in."""
+    assert scope_prefixes_allows("00_Inbox/a.md", []) is True
+    assert scope_prefixes_allows("98_Archive/a.md", []) is False
+    assert scope_prefixes_allows("95_Private/a.md", []) is False
+
+
+def test_from_disk_accepts_a_relative_path(tmp_path: Path) -> None:
+    root = tmp_path / "vault"
+    (root / "00_Inbox").mkdir(parents=True)
+    note = NotePath.from_disk(root, "00_Inbox/a.md")
+    assert note.rel == "00_Inbox/a.md"
+
+
+def test_manifest_safety_rejects_drive_relative_forms() -> None:
+    assert NotePath.is_manifest_safe("C:relative") is False
+    assert NotePath.is_manifest_safe("D:/absolute.md") is False

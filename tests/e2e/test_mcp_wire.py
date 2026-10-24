@@ -31,7 +31,7 @@ def make_vault(tmp_path: Path) -> Path:
         "98_Archive",
     ):
         (vault / relative).mkdir(parents=True, exist_ok=True)
-    (vault / "95_Private/secret.md").write_text("# s\nPRIVATE\n", encoding="utf-8")
+    (vault / "95_Private/secret.md").write_text("# s\nWIRE-PRIVATE-MARKER\n", encoding="utf-8")
     (vault / "40_Persona/Preferences/monthly-review.md").write_text(
         "---\nstatus: confirmed\n---\n\n# 每月检视\n\n每月复盘一次。\n", encoding="utf-8"
     )
@@ -98,8 +98,13 @@ class Client:
         return payload
 
     def close(self) -> None:
-        self.process.stdin.close() if self.process.stdin else None
-        self.process.wait(timeout=20)
+        if self.process.stdin:
+            self.process.stdin.close()
+        try:
+            self.process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
 
 
 @pytest.fixture()
@@ -126,7 +131,7 @@ def test_tool_listing_declares_real_arguments(client) -> None:
     instance, _ = client
     response = instance.request("tools/list")
     tools = {tool["name"]: tool for tool in response["result"]["tools"]}
-    assert len(tools) == 13
+    assert len(tools) == 14
     assert "note" in tools["note_read"]["inputSchema"]["properties"]
     assert "expected_hash" in tools["note_append"]["inputSchema"]["properties"]
     assert "operation" in tools["note_patch"]["inputSchema"]["properties"]
@@ -169,8 +174,9 @@ def test_private_zone_is_refused_over_the_wire(client) -> None:
         result = instance.call("note_read", {"note": spelling})
         assert result.get("isError") is True
         # The refusal may be rendered by the protocol layer or by the handler;
-        # what must never appear is the note's content.
-        leaked = leaked or "\nPRIVATE\n" in result.get("text", "")
+        # what must never appear is the note's content — in any field, in any
+        # rendering, so scan the whole payload JSON for the fixture marker.
+        leaked = leaked or "WIRE-PRIVATE-MARKER" in json.dumps(result, ensure_ascii=False)
     assert leaked is False
 
 
