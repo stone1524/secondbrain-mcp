@@ -18,7 +18,7 @@ What it does:
 
 1. copies ``demo-vault`` into a system-temp directory (the shipped
    ``.secondbrain`` state dir is excluded — the gate builds its own index, and
-   the live vault at E:\\Obsidian-AI-Hub is never touched: both roots are
+   the serving vault is never touched: both roots are
    asserted to sit under ``tempfile.gettempdir()`` before anything is built);
 2. sets ``SB_RAG_SEMANTIC=1`` and ``SB_RAG_MODEL_CACHE`` (``--model-cache``,
    falling back to the environment variable), builds the index in-process

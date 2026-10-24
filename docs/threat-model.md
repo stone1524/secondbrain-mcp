@@ -59,7 +59,7 @@ restore validates paths rather than trusting `from`/`to`.
   `continue-on-error`) resolves `.[dev,semantic]` fresh from `pyproject.toml`
   on every push/PR and pip-audits the exported `pip list` freeze — it sees the
   *current resolution of the declared spec*, not any venv's exact contents.
-  Out-of-band: the serving venv (`E:/Obsidian-AI-Hub/Runtime/venvs/rag`) and
+  Out-of-band: the serving venv (outside this checkout) and
   the checkout's `.venv` are audited by exporting
   `pip list --format=freeze --local`, dropping the editable self-entry, and
   running `pip-audit -r <freeze> --no-deps`. Latest out-of-band run:

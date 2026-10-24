@@ -9,7 +9,7 @@ Run from the workspace root with the project venv's python:
     secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/stress/stress.py
 
 Standard library only. Everything is built inside a system temp directory; the
-real vault (E:\\Obsidian-AI-Hub) is never touched, and no SB_* environment
+serving vault is never touched, and no SB_* environment
 variable is consulted because Settings objects are constructed explicitly.
 
 Legs

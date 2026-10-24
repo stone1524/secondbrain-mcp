@@ -45,7 +45,7 @@ Usage (from the workspace root, project venv):
     secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/bench/scale.py
     secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/bench/scale.py --quick
     secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/bench/scale.py --repeats 3
-    secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/bench/scale.py --tiers 10000 --repeats 3 --model-cache E:/Obsidian-AI-Hub/Runtime/models/rag
+    secondbrain-mcp/.venv/Scripts/python.exe secondbrain-mcp/bench/scale.py --tiers 10000 --repeats 3 --model-cache <path-to-model-cache>
 
 ``--tiers N[,N...]`` replaces the default tier list (1k/5k/10k, or 200/1k
 with ``--quick``) with the given note counts, e.g. ``--tiers 10000`` runs a
