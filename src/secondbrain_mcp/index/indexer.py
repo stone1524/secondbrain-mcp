@@ -26,7 +26,13 @@ from pathlib import Path
 
 from ..core.policy import IndexDecision, NotePath, Zone, index_decision
 from .embed import Embedder, LexicalOnlyEmbedder
-from .schema import bump_generation, get_meta, initialize, set_meta
+from .schema import (
+    bump_generation,
+    ensure_write_path_indexes,
+    get_meta,
+    initialize,
+    set_meta,
+)
 from .text import chunk_note
 
 MARKDOWN_SUFFIX = ".md"
@@ -108,6 +114,12 @@ class Indexer:
             for item in pending:
                 self._write_one(connection, item, report)
             report.deactivated = self._deactivate_vanished(connection, visited)
+            # Write-path DDL, not read-path DDL: `initialize()` runs on every
+            # query and must never create an index (see the function's
+            # docstring). This rebuild holds the index-rebuild lock and has
+            # just finished writing postings, so one scan builds the covering
+            # index that every later query reads.
+            ensure_write_path_indexes(connection)
             report.generation = bump_generation(connection)
             connection.commit()
             return report

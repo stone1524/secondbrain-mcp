@@ -86,16 +86,69 @@ def query_cores(text: str) -> list[str]:
 # Everything non-alphanumeric in one character class. CPython's ``\w`` is
 # exactly ``str.isalnum()`` plus the underscore, so ``[\W_]`` is precisely the
 # complement the old per-character generator kept — identical output, one
-# C-level substitution instead of a Python loop over every character. This key
+# C-level substitution instead of a Python loop over every character. The key
 # is computed for every structural field and for up to 8000 body characters of
-# every candidate note on every query; the generator form was the
-# second-largest cost in the profiled lexical path.
+# every candidate note on every query, so it stays on the C side.
 _NON_ALNUM = re.compile(r"[\W_]+")
 
 
 def phrase_key(value: str) -> str:
     """Punctuation-free, lower-case comparison key of a title, stem or body."""
     return _NON_ALNUM.sub("", value.lower())
+
+
+def _struct_text_key(memo: dict[str, str], value: str) -> str:
+    """phrase_key() of an identity field (document title or section heading).
+
+    These strings are per-index constants, and the scoring loop asks for the
+    same few thousand of them on every query; the regex sweep used to run again
+    for each of them on each query. A plain dict rather than
+    functools.lru_cache: the memo is cleared wholesale when the index state
+    changes, and the loop's calls are already keyed by the varchar it was
+    called with.
+    """
+    cached = memo.get(value)
+    if cached is None:
+        cached = phrase_key(value)
+        memo[value] = cached
+    return cached
+
+
+def _struct_stem_key(memo: dict[str, str], note: str) -> str:
+    """phrase_key() of the note's file stem, memoized per note path.
+
+    The stem used to come from ``Path(note).stem`` — a pathlib construction per
+    candidate note per query. ``stem_of`` reproduces pathlib's rule exactly
+    (strip the last suffix; a leading dot is not a suffix, so ".bashrc" is its
+    own stem), pinned by tests/unit/test_search_hot_path.py's stem-parity test.
+    """
+    cached = memo.get(note)
+    if cached is None:
+        cached = phrase_key(stem_of(note))
+        memo[note] = cached
+    return cached
+
+
+def stem_of(note: str) -> str:
+    """``PurePosixPath(note).stem`` without building a Path (hot path).
+
+    Vault paths are always vault-relative POSIX strings, so the pure-POSIX
+    rule is the right one and Windows separators never appear. pathlib takes a
+    suffix only when the last dot has something on *both* sides of it
+    (``0 < i < len(name) - 1``), so ".bashrc", ".md" and "trailing." keep their
+    whole name and "x.tar.gz" becomes "x.tar". Both conditions are pinned by
+    the stem-parity test.
+    """
+    name = note.rsplit("/", 1)[-1]
+    if not name or name == ".":
+        # "a/" and "a/." are directories, not note paths; the index never
+        # stores one, but a caller holding a stray string must still get
+        # pathlib's answer rather than a different one.
+        from pathlib import PurePosixPath
+
+        return PurePosixPath(note).stem
+    head, dot, tail = name.rpartition(".")
+    return head if dot and head and tail else name
 
 
 @dataclass(slots=True)
@@ -201,6 +254,22 @@ class Searcher:
             "average_body": 1.0,
             "note_bodies": None,
             "note_tokens": None,
+        }
+        # Phrase-rescue keys of the *structural* fields (document title, file
+        # stem, section heading), memoized per index state. These are properties
+        # of the index, not of the query, yet the scoring loop recomputed them
+        # for every candidate note on every search: three phrase_key() sweeps per
+        # note plus a pathlib ``Path(note).stem`` construction apiece. Both are
+        # now computed once per index state. Values are produced by the *same*
+        # expressions the loop used inline, so the memo cannot introduce a
+        # different key.
+        # Same key discipline as _stats_cache: (schema_version, generation), so
+        # a rebuild invalidates it and a force rebuild landing on the same
+        # generation number still does (it bumps schema_version via DDL).
+        self._struct_cache: dict = {
+            "key": None,
+            "text": {},
+            "stem": {},
         }
 
     # ---------- public ----------
@@ -436,6 +505,16 @@ class Searcher:
         # is enough.
         verdicts: dict[str, bool] = {}
         best: dict[str, dict] = {}
+        # The three identity fields below are properties of the *index*, not of
+        # this query, yet each was recomputed for every candidate note on every
+        # search: one ``Path(note).stem`` construction plus two phrase_key()
+        # sweeps per candidate note, i.e. work proportional to the posting list,
+        # once per query instead of once per index state. Both memos are keyed
+        # by the index state _corpus_stats just resolved, so they cannot serve
+        # keys from a previous build, and every value is produced by exactly the
+        # expression that was inline here — no key changes shape. Sizes are
+        # bounded by the index's distinct notes, titles and headings.
+        text_keys, stem_keys = self._struct_memos(connection, generation)
 
         for row in ordered_postings:
             chunk_row = chunk_by_id[row["chunk_id"]]
@@ -467,9 +546,9 @@ class Searcher:
                     "lexical": 0.0,
                     "matched": set(),
                     "struct": {
-                        phrase_key(chunk_row["title"]),
-                        phrase_key(Path(note).stem),
-                        phrase_key(chunk_row["heading"] or ""),
+                        _struct_text_key(text_keys, chunk_row["title"]),
+                        _struct_stem_key(stem_keys, note),
+                        _struct_text_key(text_keys, chunk_row["heading"] or ""),
                     },
                     "bodies": [],
                     "note_body": 0,
@@ -607,6 +686,25 @@ class Searcher:
     ) -> dict[str, int]:
         """Per-note total body size over active chunks (third of the snapshot)."""
         return self._corpus_stats(connection, generation)[2]
+
+    def _struct_memos(
+        self, connection: sqlite3.Connection, generation: int
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The two identity-field memos, rebuilt when the index state changes.
+
+        Keyed exactly like _stats_cache — (PRAGMA schema_version, generation) —
+        because the values are derived from rows that a rebuild rewrites:
+        generation alone is not monotonic (a force rebuild restarts the counter
+        at 1), while every force rebuild runs DDL and bumps schema_version. A
+        read bumps neither, so the common case is two dict lookups.
+        """
+        key = (
+            connection.execute("PRAGMA schema_version").fetchone()[0],
+            generation,
+        )
+        if self._struct_cache.get("key") != key:
+            self._struct_cache = {"key": key, "text": {}, "stem": {}}
+        return self._struct_cache["text"], self._struct_cache["stem"]
 
     def _note_token_totals(
         self, connection: sqlite3.Connection, generation: int | None = None

@@ -138,6 +138,34 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
     return connection
 
 
+def ensure_write_path_indexes(connection: sqlite3.Connection) -> None:
+    """Create the indexes that are too expensive to build on a *read*.
+
+    ``initialize()`` runs on every query (``Searcher.search`` and ``status()``
+    both begin there), so anything it creates is a write on the read path. A
+    ``CREATE INDEX IF NOT EXISTS`` looks harmless but is not: on a database
+    built before the index existed it scans the table and writes a b-tree,
+    which needs the SQLite writer. Under a concurrent rebuild that blocks for
+    the full ``busy_timeout`` and then raises ``sqlite3.OperationalError`` —
+    which is not a ``GatewayError``, so the caller only saw the SDK's opaque
+    "Error executing tool". Same reason ``idx_postings_term`` is never dropped
+    here: dropping is a write too.
+
+    So the composite index lives here and is built by ``Indexer.rebuild()`` —
+    the write path, and the one place that already expects to take the SQLite
+    writer (the registry drives it under the ``index-rebuild`` lock). A legacy
+    database opened by a read keeps its old ``idx_postings_term`` and answers
+    correctly, just slower, until the next rebuild installs the covering one.
+
+    ``Not UNIQUE``: postings has never enforced (term, chunk_id) uniqueness,
+    and a legacy index holding duplicate rows must not fail to open.
+    """
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_postings_term_chunk"
+        " ON postings(term, chunk_id, tf)"
+    )
+
+
 def get_meta(connection: sqlite3.Connection, key: str) -> str | None:
     row = connection.execute(
         "SELECT value FROM meta WHERE key = ?", (key,)
