@@ -22,7 +22,6 @@ CLEANUP_LATEST = "90_Agent/review/cleanup-candidates-latest.json"
 INBOX_PREFIX = "00_Inbox/"
 
 PENDING_MARKER = re.compile(r"^- \[ \]\s*(.+)$", re.MULTILINE)
-STATUS_LINE = re.compile(r"^status:\s*(.+)$", re.MULTILINE)
 
 
 @dataclass(slots=True)
@@ -176,6 +175,3 @@ def _age_days(stamp: str | None) -> int | None:
     if then.tzinfo is None:
         then = then.replace(tzinfo=timezone.utc)
     return max(0, (datetime.now(timezone.utc) - then).days)
-
-
-_ = STATUS_LINE

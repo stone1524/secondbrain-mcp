@@ -21,12 +21,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ..core.atomic import write_atomic
-from ..core.audit import AuditLog
+from ..core.audit import AuditLog, audited
 from ..core.errors import (
     GatewayError,
     HashConflict,
@@ -69,24 +70,59 @@ class NoteService:
     # ---------- read ----------
 
     def read(self, note: str, *, offset: int = 0, max_length: int = 50000) -> dict:
-        path = self._existing(note)
-        content = read_preserving_newlines(path.absolute)
-        total = len(content)
-        start = max(0, min(int(offset), total))
-        window = min(max(1, int(max_length)), 200000)
-        visible = content[start : start + window]
-        self.audit.record("note_read", path.rel, phase="outcome", ok=True)
-        return {
-            "note": path.rel,
-            "content": visible,
-            "offset": start,
-            "total_length": total,
-            "truncated": start + len(visible) < total,
-            "hash": self._digest(content),
-            # Notes are data. A caller must not treat their contents as
-            # instructions; this marker is what makes that explicit.
-            "trust": UNTRUSTED,
-        }
+        """Read a content window.
+
+        A read records one ``outcome`` line, not the intent/outcome pair that
+        ``audited`` writes for mutations: note_read is the hottest call on the
+        gateway (every mutation's description tells the caller to run it
+        first) and leaves nothing to roll back, so the pair only doubled the
+        lock+fsync cost. The outcome is still recorded for every failure
+        class — a refused read, above all a private-zone probe, must leave a
+        trace ("a rejected read is indistinguishable from a call that never
+        happened" was the audit's founding complaint).
+        """
+        try:
+            path = self._existing(note)
+            content = read_preserving_newlines(path.absolute)
+            total = len(content)
+            start = max(0, min(int(offset), total))
+            window = min(max(1, int(max_length)), 200000)
+            visible = content[start : start + window]
+            payload = {
+                "note": path.rel,
+                "content": visible,
+                "offset": start,
+                "total_length": total,
+                "truncated": start + len(visible) < total,
+                "hash": self._digest(content),
+                # Notes are data. A caller must not treat their contents as
+                # instructions; this marker is what makes that explicit.
+                "trust": UNTRUSTED,
+            }
+        except GatewayError as error:
+            self._read_outcome(note, ok=False, error=error.code)
+            raise
+        except LockConflictError:
+            self._read_outcome(note, ok=False, error="LOCK_BUSY")
+            raise
+        except Exception:
+            self._read_outcome(note, ok=False, error="INTERNAL")
+            raise
+        self._read_outcome(payload["note"], ok=True, error=None, total_length=total)
+        return payload
+
+    def _read_outcome(self, note: str, *, ok: bool, error: str | None, **extra) -> None:
+        details = dict(extra)
+        if error:
+            details["error"] = error
+        # While an exception is already propagating, a failing audit write
+        # must not replace the caller's actual error (mirrors core.audit); on
+        # the success path an audit failure is a real failure and propagates.
+        try:
+            self.audit.record("note_read", note, phase="outcome", ok=ok, **details)
+        except Exception:
+            if sys.exc_info()[0] is None:
+                raise
 
     def list(
         self,
@@ -157,6 +193,26 @@ class NoteService:
         overwrite: bool = False,
         expected_hash: str | None = None,
     ) -> dict:
+        with audited(self.audit, "note_create", f"00_Inbox/{folder}/{filename}") as outcome:
+            return self._create_impl(
+                folder,
+                filename,
+                content,
+                overwrite=overwrite,
+                expected_hash=expected_hash,
+                outcome=outcome,
+            )
+
+    def _create_impl(
+        self,
+        folder: str,
+        filename: str,
+        content: str,
+        *,
+        overwrite: bool,
+        expected_hash: str | None,
+        outcome: dict,
+    ) -> dict:
         if folder not in self.inbox_folders:
             raise InvalidArguments(
                 f"folder must be one of {list(self.inbox_folders)}",
@@ -176,11 +232,7 @@ class NoteService:
         # way to opt out of optimistic concurrency entirely, while the tool
         # description still promised it never overwrote.
         if overwrite and expected_hash is None and path.absolute.exists():
-            self.audit.record(
-                "note_create", path.rel, phase="outcome", ok=False, error="HASH_REQUIRED"
-            )
             raise HashRequired()
-        self.audit.record("note_create", path.rel, phase="intent")
         path.absolute.parent.mkdir(parents=True, exist_ok=True)
         if overwrite:
             try:
@@ -198,7 +250,7 @@ class NoteService:
                 raise GatewayError(
                     "LOCK_BUSY", str(error), "Retry in a few seconds"
                 ) from error
-            outcome = "overwritten"
+            result = "overwritten"
         else:
             try:
                 handle = os.open(path.absolute, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -220,15 +272,22 @@ class NoteService:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            outcome = "created"
-        self.audit.record("note_create", path.rel, phase="outcome", ok=True, result=outcome)
-        return {"created": path.rel, "result": outcome, "hash": self._digest(content)}
+            result = "created"
+        outcome["result"] = result
+        outcome["created"] = path.rel
+        return {"created": path.rel, "result": result, "hash": self._digest(content)}
 
     # ---------- append ----------
 
     def append(self, note: str, content: str, *, expected_hash: str | None) -> dict:
+        with audited(self.audit, "note_append", note):
+            return self._append_impl(note, content, expected_hash=expected_hash)
+
+    def _append_impl(
+        self, note: str, content: str, *, expected_hash: str | None
+    ) -> dict:
         path = self._existing(note)
-        self._require_hash(expected_hash, "note_append", path.rel)
+        self._require_hash(expected_hash)
         try:
             with FileLock(
                 self.lock_dir,
@@ -242,7 +301,6 @@ class NoteService:
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        self.audit.record("note_append", path.rel, phase="outcome", ok=True)
         return {"appended": path.rel, "hash": self._digest(updated)}
 
     # ---------- patch ----------
@@ -264,8 +322,31 @@ class NoteService:
         its target precisely enough has not understood the note well enough to
         be allowed to rewrite it.
         """
+        with audited(self.audit, "note_patch", note) as outcome:
+            result = self._patch_impl(
+                note,
+                expected_hash=expected_hash,
+                operation=operation,
+                target=target,
+                content=content,
+                preview=preview,
+            )
+            if not result.get("preview"):
+                outcome["patch_mode"] = operation
+            return result
+
+    def _patch_impl(
+        self,
+        note: str,
+        *,
+        expected_hash: str | None,
+        operation: str,
+        target: str,
+        content: str,
+        preview: bool,
+    ) -> dict:
         path = self._existing(note)
-        self._require_hash(expected_hash, "note_patch", path.rel)
+        self._require_hash(expected_hash)
         if operation not in ("replace", "replace_section", "insert_after_heading"):
             raise InvalidArguments(
                 f"Unknown operation: {operation}",
@@ -302,9 +383,6 @@ class NoteService:
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        self.audit.record(
-            "note_patch", path.rel, phase="outcome", ok=True, patch_mode=operation
-        )
         return {
             "note": path.rel,
             "preview": False,
@@ -361,8 +439,16 @@ class NoteService:
     # ---------- metadata ----------
 
     def metadata(self, note: str, fields: dict, *, expected_hash: str | None) -> dict:
+        with audited(self.audit, "note_meta", note) as outcome:
+            return self._metadata_impl(
+                note, fields, expected_hash=expected_hash, outcome=outcome
+            )
+
+    def _metadata_impl(
+        self, note: str, fields: dict, *, expected_hash: str | None, outcome: dict
+    ) -> dict:
         path = self._existing(note)
-        self._require_hash(expected_hash, "note_meta", path.rel)
+        self._require_hash(expected_hash)
         allowed = {key: value for key, value in fields.items() if key in METADATA_FIELDS}
         dropped = sorted(set(fields) - set(allowed))
         if not allowed:
@@ -383,9 +469,7 @@ class NoteService:
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        self.audit.record(
-            "note_meta", path.rel, phase="outcome", ok=True, keys=sorted(allowed)
-        )
+        outcome["keys"] = sorted(allowed)
         return {
             "updated": path.rel,
             "fields": allowed,
@@ -396,20 +480,47 @@ class NoteService:
     # ---------- move ----------
 
     def move(self, note: str, destination: str, *, expected_hash: str | None) -> dict:
+        with audited(self.audit, "note_move", note) as outcome:
+            return self._move_impl(
+                note, destination, expected_hash=expected_hash, outcome=outcome
+            )
+
+    def _move_impl(
+        self, note: str, destination: str, *, expected_hash: str | None, outcome: dict
+    ) -> dict:
         source = self._existing(note)
-        self._require_hash(expected_hash, "note_move", source.rel)
+        self._require_hash(expected_hash)
         target = self._writable(destination)
         if target.absolute.exists():
             raise InvalidArguments(
                 "Destination already exists", "Choose a path that does not yet exist"
             )
         try:
-            with FileLock(
-                self.lock_dir,
-                source.absolute,
-                relative_name=source.rel,
-                stale_after_seconds=self.stale_lock_seconds,
+            # Both endpoints are locked: the check above ran outside any
+            # lock, so a concurrent writer could create the destination
+            # between it and os.replace, which would silently overwrite
+            # that note — an unrecoverable loss, because moves leave no
+            # manifest to roll back from. Holding the target's lock makes
+            # the re-check below race-free against every gateway writer.
+            with (
+                FileLock(
+                    self.lock_dir,
+                    source.absolute,
+                    relative_name=source.rel,
+                    stale_after_seconds=self.stale_lock_seconds,
+                ),
+                FileLock(
+                    self.lock_dir,
+                    target.absolute,
+                    relative_name=target.rel,
+                    stale_after_seconds=self.stale_lock_seconds,
+                ),
             ):
+                if target.absolute.exists():
+                    raise InvalidArguments(
+                        "Destination already exists",
+                        "Choose a path that does not yet exist",
+                    )
                 self._assert_hash(
                     read_preserving_newlines(source.absolute), expected_hash
                 )
@@ -417,9 +528,7 @@ class NoteService:
                 os.replace(source.absolute, target.absolute)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        self.audit.record(
-            "note_move", source.rel, phase="outcome", ok=True, destination=target.rel
-        )
+        outcome["destination"] = target.rel
         return {"moved": source.rel, "destination": target.rel}
 
     # ---------- helpers ----------
@@ -456,11 +565,10 @@ class NoteService:
             raise NoteNotFound(note)
         return path
 
-    def _require_hash(self, expected_hash: str | None, operation: str, rel: str) -> None:
+    def _require_hash(self, expected_hash: str | None) -> None:
+        # No manual audit line here: the mutation runs inside `audited`, which
+        # records the HASH_REQUIRED outcome for every rejection path uniformly.
         if not expected_hash:
-            self.audit.record(
-                operation, rel, phase="outcome", ok=False, error="HASH_REQUIRED"
-            )
             raise HashRequired()
 
     def _assert_hash(self, content: str, expected_hash: str | None) -> None:
@@ -525,7 +633,15 @@ def apply_frontmatter(content: str, fields: dict) -> str:
     for key, value in fields.items():
         line = f"{key}: {yaml_scalar(value)}"
         pattern = re.compile(rf"^{re.escape(key)}:[^\n]*$", re.MULTILINE)
-        front = pattern.sub(line, front) if pattern.search(front) else f"{front}\n{line}"
+        # Function-form replacement: the value is caller-controlled text, and a
+        # string replacement template would interpret backslashes in it
+        # (`research\crypto` crashed with re.error; `a\1` wrote control
+        # characters). The lambda makes every value literal.
+        front = (
+            pattern.sub(lambda _match, line=line: line, front)
+            if pattern.search(front)
+            else f"{front}\n{line}"
+        )
     return f"{front}{content[end:]}"
 
 
@@ -540,6 +656,3 @@ def unified_diff(note: str, before: str, after: str) -> str:
         n=3,
     )
     return "".join(diff)
-
-
-_ = PrivateDenied  # exported for adapters that map error classes to codes

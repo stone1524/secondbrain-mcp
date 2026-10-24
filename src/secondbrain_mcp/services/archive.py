@@ -16,16 +16,28 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from ..core.atomic import write_atomic
-from ..core.audit import AuditLog
-from ..core.errors import HashRequired, InvalidArguments, NoteNotFound, PathDenied
+from ..core.audit import AuditLog, audited
+from ..core.errors import (
+    HashRequired,
+    InvalidArguments,
+    NoteNotFound,
+    PathDenied,
+    PrivateDenied,
+)
 from ..core.locking import FileLock, LockConflictError
-from ..core.policy import NotePath, PrivateNoteError, VaultPathError, read_allowed
+from ..core.policy import (
+    ARCHIVE_DIRNAME,
+    NotePath,
+    PrivateNoteError,
+    VaultPathError,
+)
 
 MANIFEST_SCHEMA_VERSION = 1
 
@@ -34,10 +46,11 @@ MANIFEST_SCHEMA_VERSION = 1
 class ArchiveService:
     root: Path
     audit: AuditLog
-    archive_dirname: str = "98_Archive"
+    archive_dirname: str = ARCHIVE_DIRNAME
     review_subdir: str = "Review"
     lock_dir: Path | None = None
     stale_lock_seconds: float = 300.0
+    before_move: Callable[[str], None] | None = None
 
     @property
     def archive_root(self) -> Path:
@@ -55,6 +68,18 @@ class ArchiveService:
         *,
         dry_run: bool = False,
         category: str = "",
+    ) -> dict:
+        with audited(self.audit, "archive", "(batch)") as outcome:
+            result = self._archive_impl(requests, dry_run=dry_run, category=category, outcome=outcome)
+            return result
+
+    def _archive_impl(
+        self,
+        requests: list[dict],
+        *,
+        dry_run: bool,
+        category: str,
+        outcome: dict,
     ) -> dict:
         if not requests:
             raise InvalidArguments("notes[] is required", "Pass at least one note with its hash")
@@ -104,19 +129,20 @@ class ArchiveService:
                     )
                     continue
                 planned.append(entry)
-            except (NoteNotFound, InvalidArguments, PathDenied, HashRequired) as error:
+            except (
+                NoteNotFound,
+                InvalidArguments,
+                PathDenied,
+                PrivateDenied,
+                HashRequired,
+            ) as error:
                 results.append({"note": note, "status": "rejected", "reason": str(error)})
 
+        outcome["requested"] = len(requests)
+        outcome["planned"] = len(planned)
+        outcome["dry_run"] = dry_run
+
         if dry_run or not planned:
-            self.audit.record(
-                "archive",
-                "(batch)",
-                phase="outcome",
-                ok=True,
-                dry_run=dry_run,
-                requested=len(requests),
-                planned=len(planned),
-            )
             return {
                 "dry_run": dry_run,
                 "archived": 0,
@@ -170,6 +196,7 @@ class ArchiveService:
                     else _null_lock()
                 )
                 with lock:
+                    self._run_before_move(entry["from"])
                     if self._digest(path.absolute) != entry["hash"]:
                         results.append(
                             {
@@ -179,6 +206,12 @@ class ArchiveService:
                             }
                         )
                         continue
+                    # Destination existence is re-checked under the lock: the
+                    # planning-time check ran before any lock was held, so a
+                    # concurrent writer could have created the destination in
+                    # between, and os.replace would silently overwrite it.
+                    if destination.absolute.exists():
+                        raise InvalidArguments("archive destination already exists")
                     destination.absolute.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(path.absolute, destination.absolute)
                 moved.append({**entry, "size": destination.absolute.stat().st_size})
@@ -197,14 +230,8 @@ class ArchiveService:
             state="complete" if moved else "empty",
             entries=moved,
         )
-        self.audit.record(
-            "archive",
-            "(batch)",
-            phase="outcome",
-            ok=True,
-            batch_id=batch_id,
-            archived=len(moved),
-        )
+        outcome["batch_id"] = batch_id
+        outcome["archived"] = len(moved)
         return {
             "dry_run": False,
             "archived": len(moved),
@@ -217,6 +244,17 @@ class ArchiveService:
 
     def restore(
         self, batch_id: str = "latest", *, dry_run: bool = False, only: str | None = None
+    ) -> dict:
+        with audited(self.audit, "restore", batch_id) as outcome:
+            return self._restore_impl(batch_id, dry_run=dry_run, only=only, outcome=outcome)
+
+    def _restore_impl(
+        self,
+        batch_id: str,
+        *,
+        dry_run: bool,
+        only: str | None,
+        outcome: dict,
     ) -> dict:
         manifest_path = self._resolve_manifest(batch_id)
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -261,10 +299,12 @@ class ArchiveService:
                 # this, a crafted manifest could place a file inside 95_Private
                 # using nothing but the gateway's own tools — the private zone
                 # was unreadable but still writable through this side door.
+                # PRIVATE_DENY so the privacy boundary is recognizable by the
+                # same stable code as every other private-zone refusal.
                 try:
                     original.assert_writable()
                 except PrivateNoteError as error:
-                    raise PathDenied(
+                    raise PrivateDenied(
                         "restore destination is inside a non-writable zone"
                     ) from error
                 archive_prefix = NotePath.fold(f"{self.archive_dirname}/")
@@ -300,13 +340,48 @@ class ArchiveService:
                 if dry_run:
                     results.append({"note": original.rel, "status": "would_restore"})
                     continue
-                original.absolute.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(archived.absolute, original.absolute)
+                # The occupied-path check above ran before any lock was held;
+                # between it and the replace a concurrent writer could have
+                # created the original path, and the restore would clobber it.
+                # Both the re-check and the move now run under the path's lock.
+                lock = (
+                    FileLock(
+                        self.lock_dir,
+                        original.absolute,
+                        relative_name=original.rel,
+                        stale_after_seconds=self.stale_lock_seconds,
+                    )
+                    if self.lock_dir is not None
+                    else _null_lock()
+                )
+                with lock:
+                    self._run_before_move(original.rel)
+                    if original.absolute.exists():
+                        results.append(
+                            {
+                                "note": original.rel,
+                                "status": "skipped",
+                                "reason": "original path occupied",
+                            }
+                        )
+                        continue
+                    original.absolute.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(archived.absolute, original.absolute)
                 restored.append(original.rel)
                 results.append({"note": original.rel, "status": "restored"})
-            except (VaultPathError, PathDenied, OSError) as error:
+            except (VaultPathError, PathDenied, PrivateDenied) as error:
+                # Policy refusals (untrusted manifest shapes, out-of-bounds
+                # paths, private destinations) are rejections, matching
+                # archive()'s vocabulary: a caller that learned "rejected =
+                # the request itself is unacceptable, skipped = the content or
+                # the moment made us pass" on archive() must not unlearn it on
+                # restore().
                 results.append(
-                    {"note": str(source_raw), "status": "error", "reason": str(error)}
+                    {"note": str(source_raw), "status": "rejected", "reason": str(error)}
+                )
+            except (OSError, LockConflictError) as error:
+                results.append(
+                    {"note": str(source_raw), "status": "skipped", "reason": str(error)}
                 )
 
         if restored and not dry_run:
@@ -320,15 +395,9 @@ class ArchiveService:
             write_atomic(
                 manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2)
             )
-        self.audit.record(
-            "restore",
-            "(batch)",
-            phase="outcome",
-            ok=True,
-            batch_id=batch_id,
-            restored=len(restored),
-            dry_run=dry_run,
-        )
+        outcome["batch_id"] = manifest.get("batch_id")
+        outcome["restored"] = len(restored)
+        outcome["dry_run"] = dry_run
         return {
             "batch_id": manifest.get("batch_id"),
             "dry_run": dry_run,
@@ -362,6 +431,18 @@ class ArchiveService:
 
     # ---------- helpers ----------
 
+    def _run_before_move(self, rel: str) -> None:
+        """Deterministic seam for the in-lock re-verification races.
+
+        Runs inside the path lock, immediately before the re-checks that make
+        the move atomic against a concurrent writer. Production leaves it
+        unset; tests use it to *play* the concurrent writer (rewrite the
+        source, create the destination, raise) instead of betting on thread
+        scheduling to hit the window between plan and move.
+        """
+        if self.before_move is not None:
+            self.before_move(rel)
+
     def _resolve_manifest(self, batch_id: str) -> Path:
         if not self.manifest_root.exists():
             raise InvalidArguments("No archive manifests exist yet")
@@ -383,8 +464,15 @@ class ArchiveService:
             path = NotePath.parse(self.root, note)
         except VaultPathError as error:
             raise PathDenied(str(error)) from error
-        if not read_allowed(path.key):
-            raise PathDenied("Path is outside the permitted area")
+        # Zone before existence, and the refusal carries the PRIVATE_DENY
+        # contract — the same refusal note_read gives. A private path must be
+        # refused as private (never reported as missing, which would confirm
+        # whether a file exists), and a caller must be able to recognize the
+        # privacy boundary by the stable code on every tool, not just note_read.
+        try:
+            path.assert_readable()
+        except PrivateNoteError as error:
+            raise PrivateDenied() from error
         if not path.absolute.exists():
             raise NoteNotFound(note)
         return path

@@ -80,26 +80,3 @@ class NoteNotFound(GatewayError):
 class InvalidArguments(GatewayError):
     def __init__(self, message: str, recovery: str | None = None):
         super().__init__("INVALID_ARGUMENTS", message, recovery)
-
-
-class IndexUnavailable(GatewayError):
-    def __init__(self, message: str) -> None:
-        super().__init__("INDEX_UNAVAILABLE", message, "Run index_rebuild")
-
-
-class ModelMismatch(GatewayError):
-    def __init__(self, stored: str, active: str) -> None:
-        super().__init__(
-            "INDEX_MODEL_MISMATCH",
-            f"Index was built with {stored} but the active embedder is {active}",
-            "Run index_rebuild --force to rebuild vectors for the active model",
-        )
-
-
-class RestUnavailable(GatewayError):
-    def __init__(self, message: str = "Obsidian Local REST API is not reachable") -> None:
-        super().__init__(
-            "REST_UNAVAILABLE",
-            message,
-            "Start Obsidian and enable the Local REST API plugin, then retry",
-        )

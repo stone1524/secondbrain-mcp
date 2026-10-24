@@ -45,21 +45,34 @@ class IndexDecision(Enum):
     SKIP = "skip"
 
 
+# The archive directory's name is policy, not configuration. The zone rule
+# below, the scope vocabulary (`archive_scope_requested`), the registry's
+# archive probe, and `ArchiveService`'s on-disk location must all agree on one
+# spelling; a rename would have to stay in sync in four places. The literal
+# lives here — the single source — and `load_settings` refuses an
+# SB_ARCHIVE_DIRNAME that does not fold to it (core.config), so a renamed
+# archive directory can never silently fall outside the zone rules.
+ARCHIVE_DIRNAME = "98_Archive"
+# Folded comparison form: rules run against lower-cased paths, so every
+# consumer compares with this key rather than the display spelling.
+ARCHIVE_DIRNAME_KEY = ARCHIVE_DIRNAME.replace("\\", "/").strip("/").lower()
+
+
+def _normalize(rel: str) -> str:
+    return rel.replace("\\", "/").strip("/").lower()
+
+
 # Order matters: first match wins. Patterns run against a lower-cased path, so
 # no rule needs its own case handling.
 _RULES: tuple[tuple[re.Pattern[str], Zone], ...] = (
     (re.compile(r"(?:^|/)95_private(?:/|$)"), Zone.PRIVATE),
     (re.compile(r"(?:^|/)\.obsidian(?:/|$)"), Zone.PRIVATE),
-    (re.compile(r"^98_archive(?:/|$)"), Zone.ARCHIVE),
+    (re.compile(rf"^{re.escape(ARCHIVE_DIRNAME_KEY)}(?:/|$)"), Zone.ARCHIVE),
     (re.compile(r"^90_agent(?:/|$)"), Zone.AUXILIARY),
     (re.compile(r"^30_resources/fileindex/auto-knowledge-index\.md$"), Zone.GENERATED),
     (re.compile(r"^40_persona/model/(?:audit|candidates)\.md$"), Zone.GENERATED),
     (re.compile(r"^30_resources/fileindex(?:/|$)"), Zone.LEXICAL_ONLY),
 )
-
-
-def _normalize(rel: str) -> str:
-    return rel.replace("\\", "/").strip("/").lower()
 
 
 def zone_of(rel: str) -> Zone:
@@ -117,7 +130,7 @@ def archive_scope_requested(prefixes: list[str] | None = None, *, include_archiv
     if include_archive:
         return True
     for prefix in prefixes or []:
-        if _normalize(prefix).startswith("98_archive"):
+        if _normalize(prefix).startswith(ARCHIVE_DIRNAME_KEY):
             return True
     return False
 
@@ -146,6 +159,24 @@ def scope_prefixes_allows(rel: str, prefixes: list[str]) -> bool:
     return False
 
 
+def _has_unaddressable_segment(path: str) -> bool:
+    """Whether any ``/``-separated segment ends in dots or spaces.
+
+    Win32 strips trailing dots and spaces from every path component when a
+    name is materialized. A spelling like "95_Private./x.md" therefore names
+    a *different* file than the one it would create: while the prefix does
+    not exist yet, resolve() has nothing to canonicalize against, the zone
+    rules below see "95_private." (not "95_private") and classify STANDARD,
+    and the eventual write lands in the real private directory the moment
+    Windows drops the dot. Such components are unaddressable on the primary
+    platform, so both the parser and the manifest check refuse the spelling
+    outright instead of trying to guess which file it would end up being.
+    (POSIX could carry a literal "dir." name; the ambiguity is exactly why it
+    must not travel through here.)
+    """
+    return any(segment != segment.rstrip(". ") for segment in path.split("/"))
+
+
 @dataclass(frozen=True, slots=True)
 class NotePath:
     """A validated, vault-relative note location.
@@ -170,6 +201,11 @@ class NotePath:
         # Reject Windows drive-relative forms ("C:foo") that is_absolute misses.
         if len(raw) > 1 and raw[1] == ":":
             raise VaultPathError("A relative vault path is required")
+
+        if _has_unaddressable_segment(raw.replace("\\", "/")):
+            raise VaultPathError(
+                "Path segments ending in dots or spaces are not addressable"
+            )
 
         root_path = Path(root).resolve()
         candidate = (root_path / raw).resolve()
@@ -223,5 +259,9 @@ class NotePath:
         if Path(value).is_absolute() or Path(value).root:
             return False
         if len(value) > 1 and value[1] == ":":
+            return False
+        # Same Win32 trailing-dot/space hazard as NotePath.parse — see
+        # _has_unaddressable_segment for why both sides must refuse it.
+        if _has_unaddressable_segment(normalized):
             return False
         return ".." not in PurePosixPath(normalized).parts
