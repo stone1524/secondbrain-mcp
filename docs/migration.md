@@ -27,7 +27,7 @@ survives a plain kill. In one language the provider is a function call.
 | Vector gaps | permanent after one failure | `embed_state=FAILED`, retried next run |
 | Model switch | silently mixed vector spaces | fingerprint mismatch forces rebuild |
 | Archive indexing | excluded | excluded (unchanged) |
-| Agent-ops notes | hidden by default | still hidden by default; pass `paths` |
+| Agent-ops notes | hidden by default | in default results: 90_Agent (AUXILIARY) was widened into the default scope after hiding 41% of the live corpus hid its densest notes; only `98_Archive` still needs an explicit ask (`core/policy.py` is the single decision source) |
 
 `expected_hash` becoming mandatory is the one breaking change for clients. A call
 that omits it now fails with `HASH_REQUIRED` and an instruction to call

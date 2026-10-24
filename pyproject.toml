@@ -11,7 +11,7 @@ license = { file = "LICENSE" }
 authors = [{ name = "stone1524" }]
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=1.2,<3",
+    "mcp>=2,<3",
 ]
 
 [project.optional-dependencies]
@@ -35,10 +35,7 @@ packages = ["src/secondbrain_mcp"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests/unit", "tests/e2e"]
-# The v1 modules under src/secondbrain_mcp/ (retrieval.py, tools.py, ...) are
-# superseded by core/ + index/ + services/ + tools/. Their tests asserted the old
-# contract and are kept as a behavioural reference, not as a gate.
-norecursedirs = ["legacy"]
+norecursedirs = [".venv", ".git"]
 
 [tool.ruff]
 line-length = 100

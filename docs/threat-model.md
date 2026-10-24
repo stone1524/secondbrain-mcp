@@ -54,11 +54,24 @@ restore validates paths rather than trusting `from`/`to`.
   backoff.
 - **Dependency advisories are triaged, not absent.** The shipped surface depends
   on `mcp` (which pulls `pyjwt[crypto]` for its auth paths), plus optional
-  `numpy`/`fastembed` for the semantic channel. `pip-audit` runs against both
-  the dev and the serving venvs (last clean run: 2026-10-20, after upgrading
-  pyjwt/pip/setuptools/urllib3). Upgrades on the `mcp` line are constrained by
-  the `>=1.2,<3` pin, so triage reads which package an advisory sits in, not
-  just the version number.
+  `numpy`/`fastembed` for the semantic channel. Audits run in two places. CI:
+  the `dep-audit` job in `.github/workflows/ci.yml` (non-blocking,
+  `continue-on-error`) resolves `.[dev,semantic]` fresh from `pyproject.toml`
+  on every push/PR and pip-audits the exported `pip list` freeze — it sees the
+  *current resolution of the declared spec*, not any venv's exact contents.
+  Out-of-band: the serving venv (`E:/Obsidian-AI-Hub/Runtime/venvs/rag`) and
+  the checkout's `.venv` are audited by exporting
+  `pip list --format=freeze --local`, dropping the editable self-entry, and
+  running `pip-audit -r <freeze> --no-deps`. Latest out-of-band run:
+  2026-10-24 — serving venv 41 findings in 3 packages (certifi 2026.7.22 /
+  PYSEC-2026-4320 → 2026.10.19; pillow 12.3.0 / 37 IDs → 13.0.0; filelock
+  3.32.2 / 3 CVEs → 4.2.1) and `.venv` 38 findings in 2 packages (certifi
+  2026.10.18 → 2026.10.19; pillow 12.3.0 → 13.0.0); every finding has a fix
+  version and upgrades are pending an owner decision — a red `dep-audit` run
+  is triage input, not a breach. Upgrades on the `mcp` line are constrained by
+  the `>=2,<3` pin in `pyproject.toml`, so triage reads which package an
+  advisory sits in (pillow/filelock arrive via `fastembed`, certifi via the
+  http stack), not just the version number.
 - **The nightly harness never writes the serving index.** It builds and scores
   against a staging state root, and its live probe inspects a *copy* of the
   serving database (SQLite backup API). A schema-mismatch DROP can therefore

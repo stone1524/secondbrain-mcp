@@ -18,10 +18,11 @@
 - 两道防噪门禁：语义下限 + 最小 token 数；近空桩降权
 - 索引可自愈：`embed_state` 显式跟踪，失败次轮重试；模型指纹强制重建
 - 正文编辑：`note_patch` 两阶段 diff 确认
-- 评测重建：六类查询、dev/test 分离、四道可失败门禁
+- 评测重建：六类查询、四道可失败门禁（后续补丁新增第五道 `index_side_leak`，见下）
 - 影子比对：新实现正确率高于被替换的旧实现，重叠度单独报告
 - v0.2 补丁（schema v2–v4）：postings 丢标题、df 按行计数排序反转、中英混排/连字符词不可命中、英文文件名搜不到中文笔记、交叉引用长文压过正主（rank-1 结构性身份修复）——真实库 36 案 recall@5 0.861→1.000、recall@1 0.611→0.972，零回退；旧库自动重建
 - v0.2 补丁（运维）：search 惰性重建（读不再静默清空旧库）、legacy manifest 可回滚（10/10 恢复可用）、Node 网关退役归档 + 夜间 harness 改测真实核心（healthcheck/CLI eval，暂存 state root 永不写 live 库）、依赖告警清零
+- v0.2 补丁（评测效度）：零重叠探针集 `no_shared_term` 落地（15 例，构建期机械校验与目标标题/stem/标题头零共享词）；semantic win 判定改为「词法 rank-1 miss」，修正小语料上门禁结构性为 0；recall 门按标题派生用例口径化（探针由 semantic 门与 by_category 读数承担，headline recall 仍计全量）；by_category 全类目输出（空类目记 0）+ 语义不可达笔记（`semantic_blind_notes`）标记；eval 拒跑空索引与过期 schema；`cases-dev.json` 由 CI 再生成比对，防止用例文件滞后 policy 变更
 
 ## v0.3 — 按使用反馈择机
 
@@ -29,6 +30,9 @@
 - 结构化检索：按 frontmatter 字段与日期范围过滤
 - 多 vault 支持 / 权限分层
 - 打包与发布：PyPI + `uvx` 一键运行
+- 评测 holdout：`cases-test.json` 与 dev 分离（当前 8 篇可探笔记全在 dev，拆分会使类目失测，需先扩充 demo vault）
+- 跨语言检索质量：~~`semantic_floor` 按语言对校准~~ 已完成（2026-10，v0.2.1：同语言对 0.55 / 跨语言对 0.42，文档语言按标题判定；demo vault 零重叠探针 8/15→12/15 进 top-5，`semantic_rank1_wins` 门转绿=3）。剩余 3 个 en→zh 探针经三组实验（方向分叉 floor 0.36、跨语言票权、标题拼入嵌入面）实测为模型层缺陷——正确笔记 cos 0.37–0.40 且模型自身排序里有 3–4 篇同库错误笔记在前，任何校准都放进更多噪声。唯一切实路径是换多语嵌入模型（资源取舍，需用户决策）
+- CI 增加带模型缓存的 `--semantic` job：当前 CI 只跑词法，semantic 门、embedding 后端与真实 null-vector 覆盖在 CI 口径中为 uncovered（绿 CI 不代表向量通道健康）
 
 ## 设计边界
 

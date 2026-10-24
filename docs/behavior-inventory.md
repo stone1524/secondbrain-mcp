@@ -44,8 +44,10 @@
 **排除与分区**：硬排除 5 类（私有区 / .obsidian / 归档区 / 人格审计与候选视图 / 再生聚合清单）；辅助区（自动生成的文件索引、agent 运维笔记）默认跳过、显式 `paths` 才启用；文件名存根区免嵌入省成本。
 
 **检索**：BM25(k1=1.2, b=0.75) + 精确短语奖励 + 余弦×2 融合 + 0.35 余弦地板 + 每笔记取最高分块去重。两个关键修正必须保留：
-- BM25 长度归一化只用散文行计算 avgLength（存根行会压碎真实分块的 tf 权重）；
+- BM25 长度归一化只用散文行计算 avgLength（存根行会压碎真实分块的 tf 权重）——已保留：v0.2 的 `_corpus_stats` 只统计 `body_chars > 0` 的真实散文行；
 - 双语查询扩展**只增不删**——原词永远保留，扩展词只是增加召回竞争者，最坏不伤害精确命中。
+
+> **v0.2 现状注记（2026-10）**：双语查询扩展 glossary **未迁移**。v0.2 的检索重写（按文字系统切词 script-split + RRF 融合）承担了其中一部分职责——中英混排查询不再产生「永不相等」的词形——但没有 glossary 机制，跨语言零重叠查询的召回缺口依然存在，且现在由评测的 `no_shared_term` 探针如实记录（demo vault 上跨语言方向全部 miss，见 `docs/evaluation.md`）。若跨语言召回是硬需求，需按语言对校准语义下限或换多语模型（`docs/roadmap.md`，v0.3）。
 
 **嵌入子进程**：常驻 python 助手（NDJSON 协议、懒加载模型、readline 循环而非管道迭代）；事件循环引用计数区分「一次性 CLI」（要能退出）与「常驻网关」（要保活）；stderr 持续排空防 OS 管道缓冲死锁；win32 用 taskkill /T 杀进程树。模型：fastembed 本地 ONNX 推理，bge-small-zh-v1.5，L2 归一化，E5 系列自动加 query/passage 前缀，HF 默认离线，单文本 6000 字符截断。
 
@@ -53,7 +55,11 @@
 
 ## 4. 配置面（开源版前缀 `OBSIDIAN_*` → `SB_*`）
 
-`SB_HUB` / `SB_VAULT_ROOT` / `SB_REVIEW_LOG_ROOT` / `SB_LOCK_ROOT` / `SB_AGENT_LABEL`（审计归因）/ `SB_RAG_DB` / `SB_RAG_PYTHON` / `SB_RAG_SEMANTIC=0`（纯词法模式）/ `SB_RAG_INDEX_TIMEOUT_MS` / `SB_RAG_MODEL` / `SB_RAG_MODEL_CACHE` / `SB_RAG_HF_OFFLINE` / `SB_RAG_EMBED_BATCH`。**代码中无任何凭据**——嵌入模型本地推理，无 API 依赖。
+> **v0.2 现状注记（2026-10）**：下表第一段是**生产系统**的配置面（W1 盘点时的历史记录）。开源 v0.2 实际实现的环境变量以 `core/config.py` 为准，见第二段——生产清单中的 `SB_HUB` / `SB_REVIEW_LOG_ROOT` / `SB_LOCK_ROOT` / `SB_RAG_PYTHON` / `SB_RAG_INDEX_TIMEOUT_MS` / `SB_RAG_HF_OFFLINE` 未迁移（Node 桥与独立 hub 拆除后不存在对应物；锁目录与日志目录由 `SB_STATE_ROOT` 统一派生）。
+
+生产清单（历史）：`SB_HUB` / `SB_VAULT_ROOT` / `SB_REVIEW_LOG_ROOT` / `SB_LOCK_ROOT` / `SB_AGENT_LABEL`（审计归因）/ `SB_RAG_DB` / `SB_RAG_PYTHON` / `SB_RAG_SEMANTIC=0`（纯词法模式）/ `SB_RAG_INDEX_TIMEOUT_MS` / `SB_RAG_MODEL` / `SB_RAG_MODEL_CACHE` / `SB_RAG_HF_OFFLINE` / `SB_RAG_EMBED_BATCH`。
+
+开源 v0.2 实际变量（`core/config.py`）：`SB_VAULT_ROOT`（含 `OBSIDIAN_VAULT_ROOT` 兼容别名）、`SB_STATE_ROOT`（索引/审计/锁的统一根）、`SB_RAG_DB`、`SB_AGENT_LABEL`（含 `OBSIDIAN_AGENT_LABEL` 别名）、`SB_STALE_LOCK_SECONDS`、`SB_RAG_SEMANTIC=0`（纯词法）、`SB_RAG_MODEL`、`SB_RAG_EMBED_BATCH`、`SB_RAG_MODEL_CACHE`（离线场景直通 fastembed）、`SB_RRF_K`、`SB_RRF_DEPTH`、`SB_SEMANTIC_FLOOR`、`SB_SEMANTIC_FLOOR_CROSS`（跨语言对地板，2026-10 增）、`SB_SEMANTIC_MIN_TOKENS`、`SB_STUB_BODY_CHARS`、`SB_STUB_PENALTY`、`SB_SENSITIVE_PATHS`、`SB_ARCHIVE_DIRNAME`（**仅接受与策略字面量 `98_Archive` 折叠后同名的值**——归档区位置由 `core/policy.py` 单一定义，改名会使归档内容绕过「历史不进默认答案」不变量，`load_settings` 对不一致值直接 `ConfigError`）。**代码中无任何凭据**——嵌入模型本地推理，无 API 依赖。
 
 ## 5. 相对抽取计划的修订
 

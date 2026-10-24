@@ -44,3 +44,5 @@ demo-vault/.secondbrain/
 eval/*.json
 !eval/cases-dev.json
 !eval/cases-test.json
+# CI 每次用 --report eval-report.json 重写的仓库根报告（lexical-only 跑出的全零 recall 具误导性）
+/eval-report.json
