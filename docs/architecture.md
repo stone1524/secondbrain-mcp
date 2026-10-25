@@ -43,7 +43,7 @@ core/       policy, locking, atomic, audit, errors, config
 
 ```sql
 documents(path PK, content_hash, size, mtime, updated_at, embed_state, active)
-chunks(id PK, path, heading, ordinal, content, token_count, body_chars, active)
+chunks(id PK, path, heading, title, ordinal, content, token_count, body_chars, active)
 postings(chunk_id, term, tf)                    -- 倒排索引
 embeddings(chunk_id PK, fingerprint, dim, vector)
 model_meta(fingerprint PK, model_name, dim, revision, prefix_scheme, created_at)
@@ -60,17 +60,18 @@ meta(key PK, value)
 
 **语义**：每个 generation 把全部向量拼成 `(n_chunks, dim)` 矩阵，查询做一次矩阵乘。
 
-**融合**：RRF，`score = Σ 1/(60 + rank)`，每路深度 50。
+**融合**：RRF，`score = Σ 1/(60 + rank)`，每路深度 50。RRF 之后对标题结构命中（整句查询或剥掉包装后的核心命中笔记名，`phrase_level<=1`）补乘子 `score *= 1.0 + PHRASE_BONUS * 2`（`PHRASE_BONUS = 0.5`；`searcher.py:1158-1159`）——标题命中必须在 RRF 里存活：没有它，包装查询（「关于X的内容」）会被「语义过门 + 弱词法」的两票压过标题持有者，哪怕后者 BM25 高达 2506（代码注释自证该乘子 load-bearing，`searcher.py:1154-1157`）。
 
 生产用的公式是 `lexical + cosine * 2`。实测词法分 3–35、余弦 0–1，向量最多贡献 2 分，而词法经常已经 14 分。后果可量化：11 条两种引擎都命中的查询里，混合检索与纯关键词检索的排名**完全一致**。RRF 比较名次而不是量纲，任一路都无法靠数值尺度压过另一路。
 
 语义通道有两道门禁：
 
 - 只靠语义命中的条目必须越过相似度下限，下限按查询与笔记的语言对校准：同语言对 0.55，跨中英边界对 0.42——zh 调优的嵌入模型跨语言系会丢余弦，demo vault 实测跨语言真命中落在 0.43–0.53，单一 0.55 会全部挡掉；
-- 必须越过最小 token 数（20），按**整篇笔记**计量——命中分块自身或全篇分块合计过线均可，分节清单笔记（每节十几个 token）不再整体失明，近空占位则两者皆不过；
-- 正文不足 120 字符的文档得分减半。
+- 必须越过最小 token 数（20），按**整篇笔记**计量——命中分块自身或全篇分块合计过线均可，分节清单笔记（每节十几个 token）不再整体失明，近空占位则两者皆不过。
 
 在 22 篇的活跃语料上，近空的 persona 占位文件靠近语料质心，会仅凭余弦就在无关查询上排到前列，而词法分是 0。
+
+此外还有一道收尾惩罚，不属于上面的语义门禁：RRF 融合得到最终分之后，正文不足 120 字符的文档得分乘 0.5——它作用于 RRF 融合后的最终分，词法命中同吃，近空占位无论从哪一路冒头都会被压下去（`searcher.py:1160-1162`；默认 `stub_body_chars=120`、`stub_penalty=0.5`，`searcher.py:272-273`）。
 
 ## 错误契约
 

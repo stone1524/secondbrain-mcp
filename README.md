@@ -2,7 +2,7 @@
 
 > Local-first personal knowledge base as MCP: Markdown vault + hybrid RAG retrieval + a safety-first gateway with hash locks, audit trail, privacy zones and rollback — so that AI agents can *use* your knowledge base without being able to wreck it.
 
-> 状态：✅ **v0.2** —— 14 个工具 · 175+ 个测试（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
+> 状态：✅ **v0.2** —— 14 个工具 · 单元+e2e 门禁全绿（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
 
 ## 为什么做这个
 

@@ -12,6 +12,7 @@ venv/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.coverage
 
 # 环境与密钥（只允许 .env.example 入库）
 .env

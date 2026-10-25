@@ -11,7 +11,9 @@ Exercises the artifact a user actually installs, not the source checkout, so
   3. The fresh venv's python imports ``secondbrain_mcp.adapters.mcp_stdio``.
   4. The stdio server is launched against a temp *copy* of ``demo-vault``
      (``SB_RAG_SEMANTIC=0``); JSON-RPC ``initialize`` + ``tools/list`` must
-     report exactly 14 tools including ``note_read``.
+     report exactly 14 tools including ``note_read``, and one read-only
+     ``tools/call`` (``note_read`` on a demo note) must answer with a result
+     and no ``isError``.
   5. The last stdout line is ``{"checks": [...]}``; exit code 0 only when
      every check passed. Wall-clock budget ~3 minutes.
 
@@ -47,6 +49,8 @@ INSTALL_TIMEOUT = 100.0
 IMPORT_TIMEOUT = 30.0
 SERVER_TIMEOUT = 30.0
 EXPECTED_TOOL_COUNT = 14
+# Read-only tools/call probe target inside the demo-vault copy.
+SMOKE_NOTE = "10_Notes/watering-schedule.md"
 
 _start = time.monotonic()
 _checks: list[dict] = []
@@ -331,7 +335,10 @@ def _server_checks(venv_python: Path, workdir: Path) -> None:
                 False,
                 f"{type(error).__name__}: {error}; junk={client.junk}; stderr tail: {stderr[-400:]}",
             )
-            _skip_rest(["tools_list"], "server never answered initialize")
+            _skip_rest(
+                ["tools_list", "tools_call_note_read"],
+                "server never answered initialize",
+            )
             return
         server_name = initialized.get("result", {}).get("serverInfo", {}).get("name")
         if "result" not in initialized:
@@ -340,7 +347,7 @@ def _server_checks(venv_python: Path, workdir: Path) -> None:
                 False,
                 f"no result in initialize response: {json.dumps(initialized)[:300]}",
             )
-            _skip_rest(["tools_list"], "initialize failed")
+            _skip_rest(["tools_list", "tools_call_note_read"], "initialize failed")
             return
         _record(
             "server_initialize",
@@ -362,6 +369,7 @@ def _server_checks(venv_python: Path, workdir: Path) -> None:
                 False,
                 f"{type(error).__name__}: {error}; junk={client.junk}; stderr tail: {stderr[-400:]}",
             )
+            _skip_rest(["tools_call_note_read"], "tools/list never answered")
             return
         tools = listing.get("result", {}).get("tools", [])
         names = sorted(tool.get("name", "") for tool in tools)
@@ -373,6 +381,39 @@ def _server_checks(venv_python: Path, workdir: Path) -> None:
             f"note_read={'present' if note_read_ok else 'MISSING'}: {names}"
         )
         _record("tools_list", ok, detail)
+
+        # --- tools/call: one read-only probe -----------------------------
+        # Listing the surface proves it exists; only a call proves the wheel
+        # actually executes a tool. note_read on a demo note is read-only, so
+        # the smoke never mutates the vault copy.
+        try:
+            called = client.request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "note_read", "arguments": {"note": SMOKE_NOTE}},
+                },
+                timeout=max(5.0, min(SERVER_TIMEOUT, _remaining() - 5.0)),
+            )
+        except (TimeoutError, ServerDied) as error:
+            stderr = client.close()
+            _record(
+                "tools_call_note_read",
+                False,
+                f"{type(error).__name__}: {error}; junk={client.junk}; stderr tail: {stderr[-400:]}",
+            )
+            return
+        call_result = called.get("result") or {}
+        ok = "result" in called and call_result.get("isError") is not True
+        content = call_result.get("content") or []
+        first_text = str(content[0].get("text", ""))[:200] if content else ""
+        _record(
+            "tools_call_note_read",
+            ok,
+            f"note_read({SMOKE_NOTE}) isError={call_result.get('isError')}; "
+            f"content[0]: {first_text!r}",
+        )
     finally:
         client.close()
 
@@ -383,7 +424,7 @@ def main() -> int:
         _record("wheel_build", False, "uv executable not found on PATH")
         _skip_rest(
             ["venv_create", "wheel_install", "import_adapter",
-             "server_initialize", "tools_list"],
+             "server_initialize", "tools_list", "tools_call_note_read"],
             "uv missing",
         )
     else:
@@ -391,7 +432,7 @@ def main() -> int:
         if wheel is None:
             _skip_rest(
                 ["venv_create", "wheel_install", "import_adapter",
-                 "server_initialize", "tools_list"],
+                 "server_initialize", "tools_list", "tools_call_note_read"],
                 "wheel build failed",
             )
         else:
@@ -403,18 +444,19 @@ def main() -> int:
                     venv_python = _create_venv(uv, workdir / "venv")
                     if venv_python is None:
                         _skip_rest(
-                            ["wheel_install", "import_adapter",
-                             "server_initialize", "tools_list"],
+                            ["wheel_install", "import_adapter", "server_initialize",
+                             "tools_list", "tools_call_note_read"],
                             "venv creation failed",
                         )
                     elif not _install_wheel(uv, venv_python, wheel):
                         _skip_rest(
-                            ["import_adapter", "server_initialize", "tools_list"],
+                            ["import_adapter", "server_initialize",
+                             "tools_list", "tools_call_note_read"],
                             "wheel install failed",
                         )
                     elif not _import_check(venv_python):
                         _skip_rest(
-                            ["server_initialize", "tools_list"],
+                            ["server_initialize", "tools_list", "tools_call_note_read"],
                             "import check failed",
                         )
                     else:
