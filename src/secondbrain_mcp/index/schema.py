@@ -44,8 +44,22 @@ SCHEMA_VERSION = 4
 def connect(db_path: Path | str) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Decided before sqlite3.connect(): the call itself creates a 0-byte file,
+    # so a check afterwards would see every database as new.
+    is_new = not path.exists() or path.stat().st_size == 0
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
+    if is_new:
+        # 16KiB pages, stamped only while the file is empty — on any existing
+        # file the pragma is a silent no-op (repaging needs VACUUM). It must
+        # precede journal_mode=WAL: entering WAL writes the header and freezes
+        # the page size. AB arm cache64_ps16: wall 38.6s vs 41.5s cache-alone
+        # on the 10k tier (tmp/round7/acc1-before), db 208.5MB vs 211.8MB.
+        connection.execute("PRAGMA page_size=16384")
+    # 64MiB page cache (negative = KiB). The 10k cold rebuild's superlinear
+    # tail lives in _write_one's b-tree inserts under the 2MiB default cache:
+    # the cache64 AB arm cut that phase 24.4s -> 15.9s (acc1-before, 10k).
+    connection.execute("PRAGMA cache_size=-65536")
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
     connection.execute("PRAGMA busy_timeout=5000")

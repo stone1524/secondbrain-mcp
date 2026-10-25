@@ -30,16 +30,16 @@ import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..core.errors import GatewayError
 from ..core.policy import (
     Zone,
     archive_scope_requested,
-    in_default_scope,
     read_allowed,
     scope_prefixes_allows,
     zone_of,
 )
 from .embed import Embedder, LexicalOnlyEmbedder
-from .schema import initialize
+from .schema import SCHEMA_VERSION, connect, get_meta, initialize
 from .text import cjk_ratio
 
 # numpy is imported inside the methods that use it, not here: this module is on
@@ -87,8 +87,9 @@ def query_cores(text: str) -> list[str]:
 # exactly ``str.isalnum()`` plus the underscore, so ``[\W_]`` is precisely the
 # complement the old per-character generator kept — identical output, one
 # C-level substitution instead of a Python loop over every character. The key
-# is computed for every structural field and for up to 8000 body characters of
-# every candidate note on every query, so it stays on the C side.
+# is computed for the query itself on every search, for the structural fields
+# and for each candidate chunk's body once per index state (the memos below),
+# so it stays on the C side.
 _NON_ALNUM = re.compile(r"[\W_]+")
 
 
@@ -127,6 +128,47 @@ def _struct_stem_key(memo: dict[str, str], note: str) -> str:
         cached = phrase_key(stem_of(note))
         memo[note] = cached
     return cached
+
+
+# The joined-bodies key is cut at this many characters before keying — the
+# same bound the scoring loop applied inline (searcher's phrase-rescue level 2).
+BODY_KEY_WINDOW = 8000
+
+
+def _struct_body_key(
+    memo: dict[str, str], chunk_ids: list[str], bodies: list[str]
+) -> str:
+    """``phrase_key(" ".join(bodies)[:BODY_KEY_WINDOW])``, the exact expression
+    the scoring loop ran inline, reassembled from per-chunk keys.
+
+    phrase_key deletes non-alphanumeric characters, so it distributes over a
+    join whose separator carries none: the key of the join is the
+    concatenation of the parts' keys. Each matched chunk's key is therefore
+    memoized per chunk id — a per-index constant, like the title/stem memos —
+    and the joined key is rebuilt from them, byte-identical to the inline
+    expression including the [:8000] cut, which lands inside at most one
+    chunk; that chunk's prefix key is computed fresh (its full key is stored
+    when some query includes it whole). Memoizing per *note* instead would be
+    wrong: the matched-chunk set is query-dependent, so a note reached through
+    different sections by two queries would serve the first query's body key
+    to the second and move phrase_level=2 verdicts.
+    """
+    parts: list[str] = []
+    start = 0
+    for chunk_id, content in zip(chunk_ids, bodies, strict=True):
+        if start >= BODY_KEY_WINDOW:
+            break
+        room = BODY_KEY_WINDOW - start
+        if len(content) <= room:
+            cached = memo.get(chunk_id)
+            if cached is None:
+                cached = phrase_key(content)
+                memo[chunk_id] = cached
+            parts.append(cached)
+        else:
+            parts.append(phrase_key(content[:room]))
+        start += len(content) + 1
+    return "".join(parts)
 
 
 def stem_of(note: str) -> str:
@@ -199,6 +241,11 @@ class SearchDiagnostics:
     semantic_candidates: int
     semantic_enabled: bool
     gates_applied: tuple[str, ...]
+    # Embedding rows the vector loader refused, in `name:dropped=N` form like
+    # the gates: rows whose dim does not fit the uniform matrix, and rows
+    # carrying a fingerprint other than the index's declared model. Empty on
+    # a healthy library; never silently averaged (schema.py's promise).
+    vectors_dropped: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -207,6 +254,7 @@ class SearchDiagnostics:
             "semantic_candidates": self.semantic_candidates,
             "semantic_enabled": self.semantic_enabled,
             "gates_applied": list(self.gates_applied),
+            "vectors_dropped": list(self.vectors_dropped),
         }
 
 
@@ -235,7 +283,14 @@ class Searcher:
         self.semantic_min_tokens = semantic_min_tokens
         self.stub_body_chars = stub_body_chars
         self.stub_penalty = stub_penalty
-        self._cache: dict = {"key": None, "matrix": None, "ids": None, "paths": None}
+        self._cache: dict = {
+            "key": None,
+            "matrix": None,
+            "ids": None,
+            "paths": None,
+            "paths_by_chunk": None,
+            "dropped": (),
+        }
         # Corpus statistics (document count, prose length average, per-note body
         # sizes) are query-independent; caching them per index state keeps three
         # whole-chunks-table scans off every query. The key is
@@ -256,25 +311,28 @@ class Searcher:
             "note_tokens": None,
         }
         # Phrase-rescue keys of the *structural* fields (document title, file
-        # stem, section heading), memoized per index state. These are properties
-        # of the index, not of the query, yet the scoring loop recomputed them
-        # for every candidate note on every search: three phrase_key() sweeps per
-        # note plus a pathlib ``Path(note).stem`` construction apiece. Both are
-        # now computed once per index state. Values are produced by the *same*
-        # expressions the loop used inline, so the memo cannot introduce a
-        # different key.
-        # Same key discipline as _stats_cache: (schema_version, generation), so
-        # a rebuild invalidates it and a force rebuild landing on the same
+        # stem, section heading) and of every candidate chunk's body, memoized
+        # per index state. These are properties of the index, not of the
+        # query, yet the scoring loop recomputed them for every candidate note
+        # on every search: three phrase_key() sweeps per note plus a pathlib
+        # ``Path(note).stem`` construction apiece, and a fourth sweep over the
+        # joined matched-chunk bodies. All are now computed once per index
+        # state. Values are produced by the *same* expressions the loop used
+        # inline, so the memo cannot introduce a different key.
+        # Same key discipline as _stats_cache: (schema_version, generation),
+        # so a rebuild invalidates it and a force rebuild landing on the same
         # generation number still does (it bumps schema_version via DDL).
         self._struct_cache: dict = {
             "key": None,
             "text": {},
             "stem": {},
+            "body": {},
         }
 
     # ---------- public ----------
 
     def search(self, query: Query) -> tuple[list[Hit], SearchDiagnostics]:
+        _schema_stamp_guard(self.db_path)
         connection = initialize(self.db_path)
         try:
             generation = self._generation(connection)
@@ -322,12 +380,18 @@ class Searcher:
                 if query.prefixes
                 else ("include_archive" if query.include_archive else "default")
             )
+            # When the semantic channel ran, _load_vectors refreshed the cache
+            # for this exact index state, so its drop counts describe the
+            # library this query saw. A lexical-only query never loads vectors
+            # and reports nothing.
+            vectors_dropped = self._cache.get("dropped", ()) if semantic_enabled else ()
             return hits, SearchDiagnostics(
                 scope_reason=reason,
                 lexical_candidates=len(lexical),
                 semantic_candidates=len(semantic),
                 semantic_enabled=semantic_enabled,
                 gates_applied=tuple(gates),
+                vectors_dropped=vectors_dropped,
             )
         finally:
             connection.close()
@@ -360,7 +424,15 @@ class Searcher:
                 return wants_archive_zone
             if prefixes:
                 return scope_prefixes_allows(note, prefixes)
-            return in_default_scope(note)
+            # The zone is STANDARD, LEXICAL_ONLY or AUXILIARY here — exactly
+            # the set policy.in_default_scope admits — so the old
+            # ``in_default_scope(note)`` call re-walked the zone rules just to
+            # re-derive the verdict this branch already holds: two zone_of
+            # walks per verdict on the hottest line of the lexical loop. One
+            # is enough; the prefixes branch keeps policy's own prefix
+            # matching (its read_allowed re-check is the price of not
+            # duplicating the folding rules here).
+            return True
 
         return allowed
 
@@ -505,16 +577,19 @@ class Searcher:
         # is enough.
         verdicts: dict[str, bool] = {}
         best: dict[str, dict] = {}
-        # The three identity fields below are properties of the *index*, not of
+        # The identity fields below are properties of the *index*, not of
         # this query, yet each was recomputed for every candidate note on every
         # search: one ``Path(note).stem`` construction plus two phrase_key()
-        # sweeps per candidate note, i.e. work proportional to the posting list,
-        # once per query instead of once per index state. Both memos are keyed
-        # by the index state _corpus_stats just resolved, so they cannot serve
-        # keys from a previous build, and every value is produced by exactly the
+        # sweeps per candidate note — and, in the level-2 rescue, a fourth
+        # sweep over up to 8000 joined body characters apiece — i.e. work
+        # proportional to the posting list, once per query instead of once per
+        # index state. All three memos are keyed by the index state
+        # _corpus_stats just resolved, so they cannot serve keys from a
+        # previous build, and every value is produced by exactly the
         # expression that was inline here — no key changes shape. Sizes are
-        # bounded by the index's distinct notes, titles and headings.
+        # bounded by the index's distinct notes, titles, headings and chunks.
         text_keys, stem_keys = self._struct_memos(connection, generation)
+        body_keys = self._body_keys(connection, generation)
 
         for row in ordered_postings:
             chunk_row = chunk_by_id[row["chunk_id"]]
@@ -592,7 +667,7 @@ class Searcher:
             # Levels: 0 = whole query is (inside) the title/stem;
             # 1 = wrapper-stripped core is; 2 = whole query appears in body.
             struct = {key for key in entry["struct"] if key}
-            body_key = phrase_key(" ".join(entry["bodies"])[:8000])
+            body_key = _struct_body_key(body_keys, entry["chunks"], entry["bodies"])
             level = 3
             if full_key and full_key in struct:
                 level = 0
@@ -687,24 +762,39 @@ class Searcher:
         """Per-note total body size over active chunks (third of the snapshot)."""
         return self._corpus_stats(connection, generation)[2]
 
-    def _struct_memos(
+    def _struct_state(
         self, connection: sqlite3.Connection, generation: int
-    ) -> tuple[dict[str, str], dict[str, str]]:
-        """The two identity-field memos, rebuilt when the index state changes.
+    ) -> dict:
+        """The per-index-state memo table (title/stem/body key memos).
 
         Keyed exactly like _stats_cache — (PRAGMA schema_version, generation) —
         because the values are derived from rows that a rebuild rewrites:
         generation alone is not monotonic (a force rebuild restarts the counter
         at 1), while every force rebuild runs DDL and bumps schema_version. A
-        read bumps neither, so the common case is two dict lookups.
+        read bumps neither, so the common case is one dict lookup.
         """
         key = (
             connection.execute("PRAGMA schema_version").fetchone()[0],
             generation,
         )
         if self._struct_cache.get("key") != key:
-            self._struct_cache = {"key": key, "text": {}, "stem": {}}
-        return self._struct_cache["text"], self._struct_cache["stem"]
+            self._struct_cache = {"key": key, "text": {}, "stem": {}, "body": {}}
+        return self._struct_cache
+
+    def _struct_memos(
+        self, connection: sqlite3.Connection, generation: int
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The two identity-field memos, rebuilt when the index state changes."""
+        state = self._struct_state(connection, generation)
+        return state["text"], state["stem"]
+
+    def _body_keys(
+        self, connection: sqlite3.Connection, generation: int
+    ) -> dict[str, str]:
+        """The per-chunk body-key memo, under the same state key as the
+        title/stem memos (see _struct_state for why generation alone cannot
+        key it)."""
+        return self._struct_state(connection, generation)["body"]
 
     def _note_token_totals(
         self, connection: sqlite3.Connection, generation: int | None = None
@@ -742,25 +832,100 @@ class Searcher:
         if self._cache.get("key") == key:
             return
         rows = connection.execute(
-            "SELECT e.chunk_id, e.dim, e.vector, c.path"
+            "SELECT e.chunk_id, e.fingerprint, e.dim, e.vector, c.path"
             " FROM embeddings e JOIN chunks c ON c.id = e.chunk_id AND c.active = 1"
         ).fetchall()
+        # What the write path refuses, the read refuses too. schema.py promises
+        # a fingerprint mismatch is "refused rather than silently averaged",
+        # but that refusal lived only in indexer._reconcile_model: rows that
+        # reached this table another way (a rebuild that crashed under the
+        # lock-stale race, a hand edit) kept whatever fingerprint and dim they
+        # carried, and the old per-row check (vector.size == dim) accepted
+        # every self-consistent row — one 16-dim row in an 8-dim library then
+        # blew up np.vstack with an uncaught ValueError, and every search died
+        # until a rebuild. The loader now anchors on what the write path
+        # declared — meta.model_fingerprint, and that fingerprint's dim in
+        # model_meta — and refuses the rest, reporting the counts through
+        # SearchDiagnostics.vectors_dropped.
+        fingerprint_row = connection.execute(
+            "SELECT value FROM meta WHERE key = 'model_fingerprint'"
+        ).fetchone()
+        expected_fingerprint = fingerprint_row["value"] if fingerprint_row else None
+        expected_dim: int | None = None
+        if expected_fingerprint is not None:
+            declared = connection.execute(
+                "SELECT dim FROM model_meta WHERE fingerprint = ?",
+                (expected_fingerprint,),
+            ).fetchone()
+            if declared is not None:
+                expected_dim = int(declared["dim"])
+        # Readable rows: self-consistent (the blob parses and agrees with its
+        # own dim column) and carrying the declared fingerprint. A
+        # doubly-corrupt row counts once, under the first check it fails, so
+        # the dropped counts never exceed the rows actually refused. A torn
+        # blob (byte length not a multiple of the float32 element size) fails
+        # the first check inside np.frombuffer itself and is refused like any
+        # other unusable row — before that try/except existed, its ValueError
+        # escaped _load_vectors and killed every hybrid search until a
+        # rebuild. The embeddings table has no STRICT constraint, so the
+        # same hand edit can also leave a TEXT value in the BLOB-affinity
+        # column; np.frombuffer raises TypeError for that, so both are
+        # caught.
         ids: list[str] = []
         paths: list[str] = []
         vectors: list[np.ndarray] = []
+        survivors: list[tuple[str, str, np.ndarray, int]] = []
+        dropped_dim = 0
+        dropped_fingerprint = 0
         for row in rows:
-            vector = np.frombuffer(row["vector"], dtype=np.float32)
-            if vector.size != row["dim"]:
+            try:
+                vector = np.frombuffer(row["vector"], dtype=np.float32)
+            except (ValueError, TypeError):
+                dropped_dim += 1
                 continue
-            ids.append(row["chunk_id"])
-            paths.append(row["path"])
+            if vector.size != row["dim"]:
+                dropped_dim += 1
+                continue
+            if (
+                expected_fingerprint is not None
+                and row["fingerprint"] != expected_fingerprint
+            ):
+                dropped_fingerprint += 1
+                continue
+            survivors.append((row["chunk_id"], row["path"], vector, row["dim"]))
+        if expected_dim is None and survivors:
+            # No declared dim to anchor on (model_meta row missing): the
+            # majority dim among the readable rows, smallest on a tie — a
+            # deterministic choice that does not depend on row order, so two
+            # searchers cannot build different matrices from the same corrupt
+            # library. np.vstack must never see mixed dims.
+            counts: dict[int, int] = {}
+            for survivor in survivors:
+                counts[survivor[3]] = counts.get(survivor[3], 0) + 1
+            expected_dim = min(counts, key=lambda value: (-counts[value], value))
+        for chunk_id, path, vector, dim in survivors:
+            if dim != expected_dim:
+                dropped_dim += 1
+                continue
+            ids.append(chunk_id)
+            paths.append(path)
             vectors.append(vector)
         matrix = np.vstack(vectors) if vectors else None
+        dropped: tuple[str, ...] = ()
+        if dropped_dim:
+            dropped += (f"dim_mismatch:dropped={dropped_dim}",)
+        if dropped_fingerprint:
+            dropped += (f"fingerprint_mismatch:dropped={dropped_fingerprint}",)
         self._cache = {
             "key": key,
             "matrix": matrix,
             "ids": ids,
             "paths": paths,
+            # The id -> path map is a property of this loaded state: built
+            # once here, next to the two lists it zips, instead of being
+            # re-zipped from them on every hybrid query.
+            "paths_by_chunk": dict(zip(ids, paths, strict=True)),
+            "dropped": dropped,
         }
 
     def _semantic(
@@ -791,8 +956,10 @@ class Searcher:
         # second query reading (id, path) for the *whole* active table on
         # every query — O(vault) per search — while at most CANDIDATE_LIMIT
         # notes can survive the loop below. Only `order` can index the cache,
-        # so the mapping is exact for every chunk this loop can touch.
-        paths_by_chunk = dict(zip(self._cache["ids"], self._cache["paths"], strict=True))
+        # so the mapping is exact for every chunk this loop can touch. The
+        # map is materialized once per index state in _load_vectors, not
+        # re-zipped here on every query.
+        paths_by_chunk = self._cache["paths_by_chunk"]
         selected: list[tuple[str, float]] = []
         seen: set[str] = set()
         for index in order:
@@ -1021,3 +1188,102 @@ class Searcher:
         from .text import tokenize
 
         return tokenize(text)
+
+
+# ---------- schema-stamp read guard ----------
+#
+# initialize() opens every read, and its DROP-and-recreate branch is the one
+# path where a read destroys data: a database stamped at a foreign schema
+# version was wiped in place by the very query that touched it (reproduced as
+# REPRO7 — documents 5 -> 0 behind a query, then every further search empty
+# until a rebuild). The registry preflights this rule before every tool call,
+# but the Searcher is also driven directly (the eval harness, the healthcheck,
+# library callers), so the class carries its own guard: refuse, never wipe.
+# The rule and the typing mirror tools.registry._schema_stamp_conflict_detail
+# — a genuine stamp mismatch is diagnosed as one, while a meta table that
+# exists but cannot be inspected refuses with the exception named (a transient
+# lock must not be mislabelled a schema conflict, round-8 M5) — and the texts
+# stay in the registry refusal's vocabulary so the two surfaces read alike.
+
+
+def _schema_stamp_guard(db_path: Path) -> None:
+    """Refuse — with a structured GatewayError — when opening ``db_path``
+    through initialize() would take its DROP-and-recreate branch; return when
+    the read may proceed.
+
+    Deliberately narrower than refusing every non-current database: a missing
+    file or a missing stamp only ever CREATEs missing tables, and refusing
+    those reads would break the first search on a fresh vault. The DROP branch
+    runs exactly when a stamp exists and differs from the running code — and
+    when the meta table exists but cannot be inspected, where initialize()
+    crashes mid-read either way, so the guarded refusal beats the raw error.
+    Detection reads raw through connect() only: a checker that destroys what
+    it checks is how a read wiped a serving index.
+    """
+    if not db_path.exists():
+        return
+    try:
+        connection = connect(db_path)
+    except Exception:  # noqa: BLE001 - unreadable here means unreadable there; let the read fail as it always has
+        return
+    try:
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "meta" not in tables:
+            return  # no stamp -> initialize() only creates, nothing to drop
+        stamped = get_meta(connection, "schema_version")
+        if stamped is None:
+            return
+        if int(stamped) != SCHEMA_VERSION:
+            raise GatewayError(
+                code="INDEX_UNAVAILABLE",
+                message=(
+                    "index schema stamp does not match this gateway; search"
+                    " refused to open the database through initialize(),"
+                    " which would DROP the mismatched index"
+                ),
+                recovery=(
+                    "Call index_rebuild so the schema stamp matches this"
+                    " gateway, then search again"
+                ),
+                details={
+                    "db_path": str(db_path),
+                    "stamped_schema_version": int(stamped),
+                    "expected_schema_version": SCHEMA_VERSION,
+                },
+            )
+        return
+    except GatewayError:
+        # The mismatch refusal above must reach the caller as itself, not be
+        # rewrapped by the inspection-failure arm below.
+        raise
+    except Exception as error:
+        # meta exists but cannot be queried (foreign shape, a transient
+        # lock): initialize() crashes on it mid-read either way, so a guarded
+        # refusal beats the raw error the read would have raised. The refusal
+        # is raised, not swallowed — and typed like the registry's: the
+        # exception class and message ride in the text, so a lock is not
+        # diagnosed as a schema mismatch.
+        raise GatewayError(
+            code="INDEX_UNAVAILABLE",
+            message=(
+                "index meta could not be inspected"
+                f" ({type(error).__name__}: {error}); search refused to open"
+                " the database through initialize() as a precaution — the"
+                " index was left untouched"
+            ),
+            recovery=(
+                "Resolve the inspection failure, or call index_rebuild once"
+                " the lock is free"
+            ),
+            details={
+                "db_path": str(db_path),
+                "error": f"{type(error).__name__}: {error}",
+            },
+        ) from error
+    finally:
+        connection.close()

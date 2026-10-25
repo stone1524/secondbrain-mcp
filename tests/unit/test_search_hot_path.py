@@ -17,7 +17,9 @@ from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
 
-from secondbrain_mcp.index.embed import LexicalOnlyEmbedder
+import numpy as np
+
+from secondbrain_mcp.index.embed import LexicalOnlyEmbedder, ModelInfo
 from secondbrain_mcp.index.indexer import index_vault
 from secondbrain_mcp.index.schema import initialize
 from secondbrain_mcp.index.searcher import (
@@ -311,3 +313,110 @@ def _make_vault(tmp_path: Path) -> Path:
     _write_note(vault, "10_Notes/dotted.name.md", "# 点分\n\nalpha beta\n")
     _write_note(vault, "10_Notes/.hidden.md", "# 隐藏\n\nbeta lambda\n")
     return vault
+
+
+class _StubEmbedder:
+    """Deterministic dim-8 embeddings: same text, same unit vector.
+
+    The slice of test_index.py's FakeEmbedder the vector-loader contracts
+    need: an info block (whose fingerprint the index declares in meta and
+    model_meta) plus encode_passages/encode_query. Keeps these tests offline
+    like the rest of the file.
+    """
+
+    def __init__(self, dim: int = 8):
+        self.info = ModelInfo(
+            name="stub", dim=dim, revision="test", prefix_scheme="plain"
+        )
+        self._dim = dim
+
+    def _vector(self, text: str) -> np.ndarray:
+        seed = sum(ord(character) for character in text) % 997
+        vector = np.random.default_rng(seed).random(self._dim).astype(np.float32)
+        return vector / max(float(np.linalg.norm(vector)), 1e-9)
+
+    def encode_passages(self, texts):
+        return np.vstack([self._vector(text) for text in texts])
+
+    def encode_query(self, text: str) -> np.ndarray:
+        return self._vector(text)
+
+
+def _inject_embedding(
+    db: Path, fingerprint: str, dim: int, value: float
+) -> str:
+    """Replace one active chunk's embedding row by hand and return its id.
+
+    The write path can only produce self-consistent rows, so the mixed
+    libraries under test here are built the way they arrive in production:
+    something other than the indexer wrote the row (a rebuild that crashed
+    under the lock-stale race, a hand edit).
+    """
+    connection = initialize(db)
+    try:
+        chunk_id = connection.execute(
+            "SELECT id FROM chunks WHERE active = 1 LIMIT 1"
+        ).fetchone()["id"]
+        connection.execute(
+            "INSERT OR REPLACE INTO embeddings(chunk_id, fingerprint, dim, vector)"
+            " VALUES(?, ?, ?, ?)",
+            (chunk_id, fingerprint, dim, np.full(dim, value, dtype=np.float32).tobytes()),
+        )
+        connection.commit()
+        return chunk_id
+    finally:
+        connection.close()
+
+
+def test_hybrid_search_survives_a_dim_mismatched_vector_row(tmp_path: Path) -> None:
+    """A mixed-dim embeddings library must degrade, not kill every search.
+
+    The old loader checked only that each row agreed with *itself*
+    (vector.size == dim) and handed whatever survived to np.vstack — so one
+    self-consistent 16-dim row in an 8-dim library raised an uncaught
+    ValueError there, and every search died until a rebuild. The contract: a
+    row that does not fit the uniform matrix is refused at load (the write
+    path's verdict, extended to the read), the search still answers
+    lexically, and the diagnostics say what was dropped.
+    """
+    vault = _make_vault(tmp_path)
+    db = tmp_path / "index.db"
+    stub = _StubEmbedder(dim=8)
+    index_vault(vault, db, embedder=stub)
+
+    # Self-consistent 16-dim blob carrying the index's own fingerprint: the
+    # per-row check passes it, so only the uniform-dim check can refuse it.
+    _inject_embedding(db, stub.info.fingerprint, 16, 1.0)
+
+    searcher = Searcher(db, embedder=stub)
+    hits, diagnostics = searcher.search(Query(text="alpha", mode="hybrid"))
+    assert "00_Inbox/alpha.md" in [hit.note for hit in hits]
+    assert diagnostics.vectors_dropped == ("dim_mismatch:dropped=1",)
+    assert diagnostics.as_dict()["vectors_dropped"] == ["dim_mismatch:dropped=1"]
+
+
+def test_hybrid_search_excludes_a_fingerprint_mismatched_vector_row(
+    tmp_path: Path,
+) -> None:
+    """schema.py promises a fingerprint mismatch is "refused rather than
+    silently averaged" — that promise must hold on the read path too, not only
+    in the indexer's _reconcile_model. A row embedded by another model (same
+    dim, so the matrix could absorb it without complaint) must not enter the
+    vector cache the semantic channel ranks against, and the refusal must be
+    visible in the diagnostics.
+    """
+    vault = _make_vault(tmp_path)
+    db = tmp_path / "index.db"
+    stub = _StubEmbedder(dim=8)
+    index_vault(vault, db, embedder=stub)
+
+    impostor = ModelInfo(
+        name="impostor", dim=8, revision="test", prefix_scheme="plain"
+    )
+    chunk_id = _inject_embedding(db, impostor.fingerprint, 8, 1.0)
+
+    searcher = Searcher(db, embedder=stub)
+    hits, diagnostics = searcher.search(Query(text="alpha", mode="hybrid"))
+    assert chunk_id not in searcher._cache["ids"]
+    assert diagnostics.vectors_dropped == ("fingerprint_mismatch:dropped=1",)
+    assert "00_Inbox/alpha.md" in [hit.note for hit in hits]

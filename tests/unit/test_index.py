@@ -8,7 +8,7 @@ import numpy as np
 
 from secondbrain_mcp.index.embed import LexicalOnlyEmbedder, ModelInfo
 from secondbrain_mcp.index.indexer import Indexer, index_vault
-from secondbrain_mcp.index.schema import status
+from secondbrain_mcp.index.schema import connect, status
 from secondbrain_mcp.index.searcher import Query, Searcher
 from secondbrain_mcp.index.text import body_length, chunk_note, tokenize
 
@@ -702,3 +702,49 @@ def test_search_scans_note_bodies_once_and_fetches_content_selectively(
         if " FROM chunks WHERE active" in sql and "content" in sql
     ]
     assert full_content_scans == [], full_content_scans
+
+
+# ---------- schema connection pragmas ----------
+
+
+def test_connect_sizes_the_page_cache_for_bulk_writes(tmp_path: Path) -> None:
+    """The 10k cold rebuild spends its superlinear tail inside SQLite b-tree
+    writes under the 2MiB default page cache; the cache64 AB arm (64MiB) cut
+    the wall clock by ~17% (tmp/round7 run1). connect() is the module's single
+    PRAGMA entry, so every connection - read and write alike - gets the cache."""
+    connection = connect(tmp_path / "index.db")
+    try:
+        assert connection.execute("PRAGMA cache_size").fetchone()[0] == -65536
+    finally:
+        connection.close()
+
+
+def test_connect_stamps_16k_pages_on_a_new_database(tmp_path: Path) -> None:
+    """A fresh database is laid out on 16KiB pages. The page size is honored
+    only while the file is empty and must be set before journal_mode=WAL, the
+    order the profiler's cache64_ps16 arm validated (run1: 24.4s vs 25.8s for
+    the cache alone)."""
+    connection = connect(tmp_path / "index.db")
+    try:
+        connection.execute("CREATE TABLE probe(x)")  # freezes the page size
+        assert connection.execute("PRAGMA page_size").fetchone()[0] == 16384
+    finally:
+        connection.close()
+
+
+def test_connect_leaves_an_existing_database_page_size_alone(tmp_path: Path) -> None:
+    """An existing file keeps its page size: repaging needs VACUUM, so a
+    pragma there would be a silent no-op. Newness is decided before
+    sqlite3.connect() runs - the call creates the file when it is missing."""
+    import sqlite3
+
+    db = tmp_path / "index.db"
+    raw = sqlite3.connect(db)
+    raw.execute("CREATE TABLE probe(x)")
+    raw.commit()
+    raw.close()
+    connection = connect(db)
+    try:
+        assert connection.execute("PRAGMA page_size").fetchone()[0] == 4096
+    finally:
+        connection.close()

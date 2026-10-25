@@ -11,6 +11,12 @@ Design notes tied to observed production defects:
   partial run cannot silently drop rows.
 * **The model fingerprint is written with the vectors.** A mismatch triggers a
   vector rebuild instead of producing an index that mixes two vector spaces.
+* **A document that needs no work converges.** An empty note writes zero chunks
+  by design, so its row is stamped ``embed_state = 'EMPTY'`` — without that
+  stamp the zero-chunks completeness check re-processed the note on every run.
+* **Deactivation compares exact on-disk spellings.** ``Path.exists()`` matches
+  any casing on NTFS, so after a case-only rename the old row stayed active
+  next to the new one — one file, two identities, df doubled.
 * Documents are written one at a time; the whole changed set is never held in
   memory.
 """
@@ -88,6 +94,23 @@ def _chunk_id(rel: str, ordinal: int) -> str:
     return hashlib.sha256(f"{rel}#{ordinal}".encode()).hexdigest()[:32]
 
 
+@dataclass(slots=True)
+class _ScanSnapshot:
+    """One preloaded copy of the completeness inputs.
+
+    The warm scan asked the database two point queries per note — 20k executes
+    for 10k notes, about 60% of a 37s warm scan measured under cProfile
+    (tmp/round9). One sequential read of each small table replaces them with
+    dict lookups. The scan phase writes nothing, so the copy stays consistent
+    from preload until _write_one begins; _is_complete rebuilds it on demand
+    when no snapshot is supplied, keeping standalone calls correct.
+    """
+
+    documents: dict[str, tuple[str, int, str]]  # path -> (content_hash, active, embed_state)
+    chunk_counts: dict[str, int]  # path -> live (active=1) chunk count
+    embed_gaps: dict[str, int]  # path -> live chunks without an embedding
+
+
 class Indexer:
     def __init__(
         self,
@@ -153,9 +176,10 @@ class Indexer:
         include_archive: bool = False,
     ) -> list[dict]:
         pending: list[dict] = []
+        snapshot = None if force else self._load_snapshot(connection)
         for file in _walk(self.vault_root):
             try:
-                note = NotePath.from_disk(self.vault_root, file)
+                note = NotePath.from_resolved_root(self.vault_root, file)
             except ValueError:
                 report.skipped += 1
                 continue
@@ -168,6 +192,14 @@ class Indexer:
                 # X back then".
                 if not (include_archive and note.zone is Zone.ARCHIVE):
                     report.skipped += 1
+                    # Out of scope but present on disk: mark it visited so the
+                    # deactivation set-difference below does not read a scope
+                    # this run chose not to index as vanished work — which used
+                    # to cost a second full-vault walk on every default
+                    # increment that followed an include_archive one (round-8
+                    # M3). Deactivation semantics are untouched: a skipped file
+                    # that is genuinely gone is not walked, hence not visited.
+                    visited.add(note.rel)
                     continue
                 decision = IndexDecision.LEXICAL_ONLY
             try:
@@ -180,7 +212,9 @@ class Indexer:
 
             visited.add(note.rel)
             content_hash = sha256_bytes(payload)
-            if not force and self._is_complete(connection, note.rel, content_hash, decision):
+            if not force and self._is_complete(
+                connection, note.rel, content_hash, decision, snapshot
+            ):
                 report.unchanged += 1
                 continue
             # No content in `pending`: only the path and the indexing decision.
@@ -196,32 +230,61 @@ class Indexer:
         report.details["visited"] = len(visited)
         return pending
 
+    def _load_snapshot(self, connection: sqlite3.Connection) -> _ScanSnapshot:
+        documents = {
+            row["path"]: (row["content_hash"], row["active"], row["embed_state"])
+            for row in connection.execute(
+                "SELECT path, content_hash, active, embed_state FROM documents"
+            )
+        }
+        chunk_counts = {
+            row["path"]: row["n"]
+            for row in connection.execute(
+                "SELECT path, COUNT(*) AS n FROM chunks WHERE active = 1"
+                " GROUP BY path"
+            )
+        }
+        embed_gaps: dict[str, int] = {}
+        if self.has_semantic_backend:
+            embed_gaps = {
+                row["path"]: row["n"]
+                for row in connection.execute(
+                    "SELECT path, COUNT(*) AS n FROM chunks WHERE active = 1"
+                    " AND id NOT IN (SELECT chunk_id FROM embeddings) GROUP BY path"
+                )
+            }
+        return _ScanSnapshot(
+            documents=documents, chunk_counts=chunk_counts, embed_gaps=embed_gaps
+        )
+
     def _is_complete(
         self,
         connection: sqlite3.Connection,
         rel: str,
         content_hash: str,
         decision: IndexDecision,
+        snapshot: _ScanSnapshot | None = None,
     ) -> bool:
-        row = connection.execute(
-            "SELECT content_hash, active FROM documents WHERE path = ?", (rel,)
-        ).fetchone()
-        if row is None or row["content_hash"] != content_hash or row["active"] != 1:
+        if snapshot is None:
+            snapshot = self._load_snapshot(connection)
+        row = snapshot.documents.get(rel)
+        if row is None or row[0] != content_hash or row[1] != 1:
             return False
-        if connection.execute(
-            "SELECT COUNT(*) AS n FROM chunks WHERE path = ? AND active = 1", (rel,)
-        ).fetchone()["n"] == 0:
+        live_chunks = snapshot.chunk_counts.get(rel, 0)
+        if row[2] == "EMPTY":
+            # Written for a note that produces no chunks at all — chunk_note("")
+            # returns [] for an empty note by design. The stamp is only trusted
+            # when the chunk count agrees: it can only grow once the hash
+            # changes, but a hand-edited database injecting EMPTY next to live
+            # chunks used to early-return here and never heal (round-8 M4).
+            return live_chunks == 0
+        if live_chunks == 0:
             return False
         if decision is IndexDecision.LEXICAL_ONLY or not self.has_semantic_backend:
             return True
         # A document that was committed while embedding was unavailable must be
         # re-processed; a hash-only test made the gap permanent in production.
-        gap = connection.execute(
-            "SELECT COUNT(*) AS n FROM chunks WHERE path = ? AND active = 1"
-            " AND id NOT IN (SELECT chunk_id FROM embeddings)",
-            (rel,),
-        ).fetchone()["n"]
-        return gap == 0
+        return snapshot.embed_gaps.get(rel, 0) == 0
 
     # ---------- write ----------
 
@@ -285,7 +348,12 @@ class Indexer:
             inserted.append((chunk_id, chunk.content))
 
         embed_state = "LEXICAL_ONLY"
-        if item["decision"] is IndexDecision.INDEX and inserted and self.has_semantic_backend:
+        if not chunks:
+            # A note whose every line is blank yields no chunks by design; the
+            # EMPTY stamp is what lets _is_complete converge on it instead of
+            # re-processing it on every run.
+            embed_state = "EMPTY"
+        elif item["decision"] is IndexDecision.INDEX and inserted and self.has_semantic_backend:
             embed_state = self._embed(connection, inserted, report)
 
         connection.execute(
@@ -366,20 +434,33 @@ class Indexer:
     def _deactivate_vanished(
         self, connection: sqlite3.Connection, visited: set[str]
     ) -> int:
-        """Retire documents that are indexed but no longer on disk.
+        """Retire documents whose exact spelling no longer exists on disk.
 
-        Existence is the test, not membership in ``visited``: a scoped run must
-        never deactivate rows it simply did not look at.
+        Presence is compared against the walk's on-disk spellings, not against
+        ``Path.exists()``: NTFS matches any casing, so after a case-only rename
+        (GARDEN.md -> garden.md) an exists() probe kept the old row active while
+        the new spelling was written as a second row — one file, two identities.
+        A spelling absent from the walk has been deleted or renamed away; either
+        way the stored spelling is stale. Membership in ``visited`` stays as the
+        guard for rows this run saw and wrote, so a partial run can never
+        deactivate rows it did not look at. Skipped-but-present files count as
+        visited (they were seen on disk; the run merely chose not to index
+        them), so the walk runs only when some active row truly was not seen —
+        the every-note-unchanged run pays nothing, and neither does the default
+        increment that follows an include_archive one.
         """
-        deactivated = 0
         rows = connection.execute(
             "SELECT path FROM documents WHERE active = 1"
         ).fetchall()
-        for row in rows:
-            rel = row["path"]
-            if rel in visited:
-                continue
-            if (self.vault_root / rel).exists():
+        stale = [row["path"] for row in rows if row["path"] not in visited]
+        if not stale:
+            return 0
+        present = {
+            file.relative_to(self.vault_root).as_posix() for file in _walk(self.vault_root)
+        }
+        deactivated = 0
+        for rel in stale:
+            if rel in present:
                 continue
             connection.execute("UPDATE chunks SET active = 0 WHERE path = ?", (rel,))
             connection.execute("UPDATE documents SET active = 0 WHERE path = ?", (rel,))
