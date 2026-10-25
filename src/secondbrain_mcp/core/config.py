@@ -21,6 +21,15 @@ class ConfigError(ValueError):
     """A configuration value is missing or malformed."""
 
 
+# The index-rebuild lock must outlive a full embedded rebuild: measured 16.7s
+# at 1.5k notes, ~111s linearly extrapolated at 10k, slower machines included.
+# The per-note 300s window (SB_STALE_LOCK_SECONDS) expiring under a LIVE
+# rebuild lets the next contender rotate the lock away and rebuild
+# concurrently, so the rebuild window is its own knob, an order of magnitude
+# above the per-note default.
+INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT = 3600.0
+
+
 def _env_path(name: str, default: Path | None) -> Path | None:
     raw = os.environ.get(name)
     if raw is None or raw.strip() == "":
@@ -69,6 +78,10 @@ class Settings:
     archive_dirname: str = ARCHIVE_DIRNAME
     inbox_folders: tuple[str, ...] = ("Web", "Conversations", "Files")
     stale_lock_seconds: float = 300.0
+    # Separate knob from stale_lock_seconds: see
+    # INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT for why the rebuild window
+    # cannot share the per-note one.
+    index_rebuild_lock_stale_seconds: float = INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT
     semantic_enabled: bool = True
     embed_model: str = "BAAI/bge-small-zh-v1.5"
     embed_batch: int = 0
@@ -158,6 +171,10 @@ def load_settings(
         # must be visible in the answers rather than only in this module.
         is_demo_vault=resolved_vault == default_vault.resolve(),
         stale_lock_seconds=_env_float("SB_STALE_LOCK_SECONDS", 300.0),
+        index_rebuild_lock_stale_seconds=_env_float(
+            "SB_INDEX_REBUILD_LOCK_STALE_SECONDS",
+            INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT,
+        ),
         semantic_enabled=_env_bool("SB_RAG_SEMANTIC", True),
         embed_model=os.environ.get("SB_RAG_MODEL", "BAAI/bge-small-zh-v1.5"),
         embed_batch=_env_int("SB_RAG_EMBED_BATCH", 0),

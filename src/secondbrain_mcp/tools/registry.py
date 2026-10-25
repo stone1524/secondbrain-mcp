@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..core.config import INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT
 from ..core.errors import GatewayError, InvalidArguments
 from ..core.locking import FileLock, LockConflictError
 from ..core.policy import (
@@ -121,7 +122,13 @@ def _mark_index_dirty(db_path) -> None:
         pass
 
 
-def _ensure_index(indexer: Indexer, lock_dir, *, include_archive: bool = False) -> str | None:
+def _ensure_index(
+    indexer: Indexer,
+    lock_dir,
+    *,
+    include_archive: bool = False,
+    stale_after_seconds: float = INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT,
+) -> str | None:
     """Rebuild in place when the index cannot answer. Returns a note for the
     caller to surface, or None when nothing happened.
 
@@ -129,6 +136,10 @@ def _ensure_index(indexer: Indexer, lock_dir, *, include_archive: bool = False) 
     does not block — a schema-reconciled database is already good enough to
     answer with. Embedding may be slow (seconds per note); that is paid once
     per restart, in the first query, instead of the index being silently dead.
+    ``stale_after_seconds`` is passed explicitly for the same reason: the
+    embedded rebuild runs minutes at 10k notes, so FileLock's per-note 300s
+    default would expire under a LIVE rebuild and let the next contender
+    rotate the lock away and rebuild concurrently.
 
     ``include_archive`` indexes the archive lexically on that call. The archive
     is skipped by default (it is history), so a caller asking for it needs rows
@@ -142,7 +153,12 @@ def _ensure_index(indexer: Indexer, lock_dir, *, include_archive: bool = False) 
     if not stale and not archive_missing:
         return None
     try:
-        with FileLock(lock_dir, indexer.db_path, relative_name="index-rebuild"):
+        with FileLock(
+            lock_dir,
+            indexer.db_path,
+            relative_name="index-rebuild",
+            stale_after_seconds=stale_after_seconds,
+        ):
             # Re-check under the lock: a sibling process may have just rebuilt.
             if _index_is_stale(indexer.db_path, indexer.vault_root) or (
                 include_archive and not _archive_indexed(indexer.db_path)
@@ -189,6 +205,142 @@ def _mark_index_clean(db_path) -> None:
         pass
 
 
+_STALE_SCHEMA_NOTE = (
+    "index schema stamp does not match this gateway; refused to open the"
+    " database through initialize(), which would DROP the mismatched index"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _SchemaRefusal:
+    """Why a read is refused, in the two text grades the payloads need: the
+    ``index_note`` sentence (index_status) and the ``empty_reason`` detail
+    (search). Typed instead of one fixed string — a transient inspection
+    failure ("database is locked", I/O) refuses exactly like a genuine stamp
+    mismatch, but must not be *diagnosed* as one (round-8 M5)."""
+
+    index_note: str
+    empty_reason_detail: str
+
+
+_SCHEMA_MISMATCH_REFUSAL = _SchemaRefusal(
+    index_note=_STALE_SCHEMA_NOTE,
+    empty_reason_detail=(
+        "The index schema does not match this gateway version and"
+        " could not be rebuilt; answering from it would drop it."
+    ),
+)
+
+
+def _unreadable_index_refusal(error: Exception) -> _SchemaRefusal:
+    """The refusal text for a meta table that exists but cannot be inspected.
+    The exception class and message ride in the text: a lock and a foreign
+    shape refuse alike, but the operator can tell which one happened."""
+    detail = f"{type(error).__name__}: {error}"
+    return _SchemaRefusal(
+        index_note=(
+            f"index meta could not be inspected ({detail}); refused to open the"
+            " database through initialize() as a precaution — the index was"
+            " left untouched"
+        ),
+        empty_reason_detail=(
+            f"The index could not be inspected ({detail}); answering from it is"
+            " refused as a precaution and the index was left untouched."
+        ),
+    )
+
+
+def _schema_stamp_conflict_detail(db_path) -> _SchemaRefusal | None:
+    """The typed face of the guard: why opening this database through
+    initialize() would take its DROP-and-recreate branch — the one path where a
+    read destroys data — or None when the read may proceed.
+
+    Deliberately narrower than schema_is_current, whose False also covers a
+    file that does not exist yet or carries no stamp: there initialize() merely
+    CREATEs missing tables, and refusing those reads would break the first
+    search on a fresh vault. The DROP branch runs exactly when a stamp exists
+    and differs from the running code, so that is all this checks — raw,
+    through connect() only, the same rule _index_is_stale follows: a checker
+    that destroys what it checks is how a read wipes a serving index.
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return None
+    try:
+        connection = connect(path)
+    except Exception:  # noqa: BLE001 - unreadable here means unreadable there; let the read fail as it always has
+        return None
+    try:
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "meta" not in tables:
+            return None  # no stamp -> initialize() only creates, nothing to drop
+        version = get_meta(connection, "schema_version")
+        if version is None:
+            return None
+        if int(version) != SCHEMA_VERSION:
+            return _SCHEMA_MISMATCH_REFUSAL
+        return None
+    except Exception as error:  # noqa: BLE001 - meta exists but cannot be queried (foreign
+        # shape, unreadable sqlite_master, a transient lock): initialize()
+        # crashes on it mid-read either way, so a guarded refusal beats the raw
+        # error the read would have raised. The refusal is typed — a lock must
+        # not be diagnosed as a schema mismatch (M5) — and only a connect()
+        # failure stays None (above).
+        return _unreadable_index_refusal(error)
+    finally:
+        connection.close()
+
+
+def _schema_stamp_conflicts(db_path) -> bool:
+    """Whether opening this database through initialize() would take its
+    DROP-and-recreate branch — the one path where a read destroys data.
+    Boolean face of _schema_stamp_conflict_detail, which carries the typed
+    refusal text; the fail-closed semantics are identical.
+    """
+    return _schema_stamp_conflict_detail(db_path) is not None
+
+
+def _unreconciled_status(db_path, index_note: str = _STALE_SCHEMA_NOTE) -> dict:
+    """status() opens through initialize(), whose DROP branch destroys a
+    schema-mismatched database before counting it — a report that wipes its own
+    subject (measured unfixed: documents 1 -> 0). When reconciliation did not
+    happen, report what a raw, non-initializing connection can answer instead.
+    Counts a foreign schema cannot answer honestly are reported as null rather
+    than filled with zeros that would read as healthy; ``index_note`` carries
+    the typed refusal (the caller passes _schema_stamp_conflict_detail's
+    diagnosis, so a transient lock is not reported as a schema mismatch).
+    """
+    payload: dict = {
+        "schema_version": SCHEMA_VERSION,
+        "db_path": str(db_path),
+        "index_note": index_note,
+    }
+    try:
+        connection = connect(db_path)
+    except Exception:  # noqa: BLE001 - unreadable: report the refusal and nothing else
+        return payload
+    try:
+        payload["documents"] = connection.execute(
+            "SELECT COUNT(*) AS n FROM documents WHERE active = 1"
+        ).fetchone()["n"]
+    except Exception:  # noqa: BLE001 - a foreign schema may not have this shape
+        payload["documents"] = None
+    try:
+        payload["chunks"] = connection.execute(
+            "SELECT COUNT(*) AS n FROM chunks WHERE active = 1"
+        ).fetchone()["n"]
+    except Exception:  # noqa: BLE001 - a foreign schema may not have this shape
+        payload["chunks"] = None
+    finally:
+        connection.close()
+    return payload
+
+
 def build_tools(
     *,
     notes: NoteService,
@@ -198,6 +350,10 @@ def build_tools(
     searcher: Searcher,
     embedder: Embedder,
     lock_dir=None,
+    # The index-rebuild lock window, deliberately separate from the per-note
+    # stale_lock_seconds the services carry: see
+    # INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT in core.config.
+    index_rebuild_lock_stale_seconds: float = INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT,
     vault_root: Path | None = None,
     is_demo_vault: bool = False,
     degraded_reason: str | None = None,
@@ -231,9 +387,54 @@ def build_tools(
             # told to include them. Without this arm the query was allowed
             # and answered zero, silently.
             wants_archive = include_archive or archive_scope_requested(list(prefixes))
-            note = _ensure_index(indexer, lock_dir, include_archive=wants_archive)
+            note = _ensure_index(
+                indexer,
+                lock_dir,
+                include_archive=wants_archive,
+                stale_after_seconds=index_rebuild_lock_stale_seconds,
+            )
         else:
             note = None
+        refusal = _schema_stamp_conflict_detail(indexer.db_path)
+        if refusal is not None:
+            # Reconciliation did not happen (the rebuild lock is held elsewhere,
+            # or the rebuild failed), and Searcher.search opens through
+            # initialize() — whose DROP branch destroys a schema-mismatched
+            # database mid-query. Measured unfixed: documents 1 -> 0 behind a
+            # helpful-looking "another process" note. An explained empty
+            # answer beats a silently wiped index. The diagnosis is typed: a
+            # transient inspection failure refuses like a mismatch but is not
+            # diagnosed as one.
+            payload = {
+                "query": query,
+                "mode": mode,
+                "scope": {
+                    "prefixes": list(prefixes),
+                    "include_archive": include_archive,
+                },
+                "hits": [],
+                "requires_note_read_for_full_evidence": True,
+                "empty_reason": {
+                    "reason": "index_unavailable",
+                    "detail": refusal.empty_reason_detail,
+                    "scope": {
+                        "prefixes": list(prefixes),
+                        "include_archive": include_archive,
+                    },
+                    "suggestions": [
+                        (
+                            "Retry shortly: the rebuild holding the lock may"
+                            " finish and reconcile the schema"
+                        ),
+                        "Call index_rebuild once the lock is free",
+                    ],
+                },
+            }
+            _label_vault(payload)
+            if degraded_reason:
+                payload["degraded_reason"] = degraded_reason
+            payload["index_note"] = note or refusal.index_note
+            return payload
         hits, diagnostics = searcher.search(
             Query(
                 text=query,
@@ -269,15 +470,33 @@ def build_tools(
             )
         return payload
 
-    index_rebuild = index_rebuild_tool(indexer, lock_dir)
+    index_rebuild = index_rebuild_tool(
+        indexer, lock_dir, stale_after_seconds=index_rebuild_lock_stale_seconds
+    )
 
     def index_status_tool() -> dict:
-        payload = dict(index_status(indexer.db_path))
+        # Reconcile BEFORE any read: status() opens through initialize(), whose
+        # DROP branch is not rollback-safe and runs outside the rebuild lock —
+        # a report that first destroyed the index it reports on, leaving
+        # documents at 0 whenever the rescue rebuild could not run (lock held
+        # elsewhere, rebuild failed).
+        note = None
         if lock_dir is not None:
-            note = _ensure_index(indexer, lock_dir)
-            if note:
-                payload["index_note"] = note
-                payload.update(index_status(indexer.db_path))
+            note = _ensure_index(
+                indexer, lock_dir, stale_after_seconds=index_rebuild_lock_stale_seconds
+            )
+        refusal = _schema_stamp_conflict_detail(indexer.db_path)
+        if refusal is not None:
+            payload = _unreconciled_status(indexer.db_path, index_note=refusal.index_note)
+        else:
+            payload = dict(index_status(indexer.db_path))
+        if note:
+            # The refusal arm already carries _STALE_SCHEMA_NOTE as its
+            # index_note — the reason the counts may be null. The rebuild note
+            # (lock held elsewhere / rebuild failed) explains why no automatic
+            # recovery happened; append it, never overwrite the refusal.
+            refusal = payload.get("index_note")
+            payload["index_note"] = f"{refusal}; {note}" if refusal else note
         _label_vault(payload)
         if degraded_reason:
             payload["degraded_reason"] = degraded_reason
@@ -584,19 +803,31 @@ def build_tools(
     return {spec.name: spec for spec in specs}
 
 
-def index_rebuild_tool(indexer: Indexer, lock_dir) -> Callable[..., Any]:
+def index_rebuild_tool(
+    indexer: Indexer,
+    lock_dir,
+    *,
+    stale_after_seconds: float = INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT,
+) -> Callable[..., Any]:
     def index_rebuild(force: bool = False) -> dict:
         # Same lock as the lazy rebuild path (_ensure_index): without it, two
         # client processes rebuilding at once — or a rebuild racing index_status's
         # initialize() — collided on the SQLite writer and surfaced as a raw
         # sqlite3.OperationalError, which is not a GatewayError and therefore
-        # reached the caller as the SDK's opaque "Error executing tool".
+        # reached the caller as the SDK's opaque "Error executing tool". The
+        # window is passed explicitly for the same reason: the per-note 300s
+        # default would expire under a LIVE rebuild at scale.
         if lock_dir is None:
             report = indexer.rebuild(force=force)
             _mark_index_clean(indexer.db_path)
             return report.as_dict()
         try:
-            with FileLock(lock_dir, indexer.db_path, relative_name="index-rebuild"):
+            with FileLock(
+                lock_dir,
+                indexer.db_path,
+                relative_name="index-rebuild",
+                stale_after_seconds=stale_after_seconds,
+            ):
                 report = indexer.rebuild(force=force)
                 _mark_index_clean(indexer.db_path)
         except LockConflictError as error:

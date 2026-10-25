@@ -164,6 +164,44 @@ def test_stdio_main_reports_a_config_error_without_a_traceback(tmp_path: Path) -
     assert "Traceback" not in result.stderr
 
 
+def test_index_rebuild_lock_stale_seconds_default_is_3600(tmp_path: Path, monkeypatch) -> None:
+    """The index-rebuild lock window ships its own default (3600s), separate
+    from the per-note SB_STALE_LOCK_SECONDS (300s): an embedded rebuild runs
+    minutes at 10k notes, so the per-note window would expire under it."""
+    _clear_vault_env(monkeypatch)
+    monkeypatch.setenv("SB_VAULT_ROOT", str(tmp_path))
+    monkeypatch.delenv("SB_INDEX_REBUILD_LOCK_STALE_SECONDS", raising=False)
+    monkeypatch.delenv("SB_STALE_LOCK_SECONDS", raising=False)
+    settings = load_settings()
+    assert settings.index_rebuild_lock_stale_seconds == 3600.0
+    assert settings.stale_lock_seconds == 300.0
+
+
+def test_index_rebuild_lock_stale_seconds_override_is_parsed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_vault_env(monkeypatch)
+    monkeypatch.setenv("SB_VAULT_ROOT", str(tmp_path))
+    monkeypatch.setenv("SB_INDEX_REBUILD_LOCK_STALE_SECONDS", "1800")
+    monkeypatch.setenv("SB_STALE_LOCK_SECONDS", "111")
+    settings = load_settings()
+    assert settings.index_rebuild_lock_stale_seconds == 1800.0
+    assert settings.stale_lock_seconds == 111.0, (
+        "the per-note knob keeps its own parsed value"
+    )
+
+
+def test_index_rebuild_lock_stale_seconds_rejects_non_numeric(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _clear_vault_env(monkeypatch)
+    monkeypatch.setenv("SB_VAULT_ROOT", str(tmp_path))
+    monkeypatch.setenv("SB_INDEX_REBUILD_LOCK_STALE_SECONDS", "abc")
+    with pytest.raises(config.ConfigError) as caught:
+        load_settings()
+    assert "SB_INDEX_REBUILD_LOCK_STALE_SECONDS" in str(caught.value)
+
+
 def test_degraded_embedder_is_visible_in_search_and_status(
     tmp_path: Path, monkeypatch
 ) -> None:

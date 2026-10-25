@@ -1357,3 +1357,146 @@ def test_trailing_dot_private_spelling_is_refused_for_every_tool(tools) -> None:
     assert not real_private.exists()
     leftovers = [path for path in settings.vault_root.rglob("*") if path.name.endswith(".")]
     assert leftovers == []
+
+
+# ---------- append and move: the success paths and the in-lock recheck ----------
+
+
+def test_append_success_writes_the_exact_frame_and_the_new_hash(tools) -> None:
+    """Every in-process append call in the suite was a rejection (missing hash,
+    stale hash, private zone), so the success path — read under the lock, frame
+    the update, write it atomically, return the new digest — was never
+    executed. The frame is exactly the original bytes + "\\n" + content +
+    "\\n", and the returned hash must be the digest of what actually landed on
+    disk, not of what the caller asked for."""
+    registry, settings = tools
+    created = dispatch(
+        "note_create", {"folder": "Web", "filename": "appended.md", "content": "original"}, registry
+    )
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+    original = (settings.vault_root / created["created"]).read_bytes()
+    content = "appended line"
+
+    payload = dispatch(
+        "note_append",
+        {"note": created["created"], "content": content, "expected_hash": read["hash"]},
+        registry,
+    )
+
+    assert payload.get("isError") is not True, payload
+    assert payload["appended"] == created["created"]
+    expected = original + b"\n" + content.encode("utf-8") + b"\n"
+    landed = (settings.vault_root / created["created"]).read_bytes()
+    assert landed == expected
+    assert payload["hash"] == hashlib.sha256(expected).hexdigest()
+    outcome = [
+        record
+        for record in _audit_records(settings)
+        if record["operation"] == "note_append" and record["phase"] == "outcome"
+    ][-1]
+    assert outcome["ok"] is True
+
+
+def test_append_reports_lock_busy_instead_of_racing_the_writer(tools) -> None:
+    """A competing lock holder must turn the append into LOCK_BUSY before the
+    frame-and-write arm runs — the mutation must never touch the note without
+    owning its lock."""
+    registry, settings = tools
+    created = dispatch(
+        "note_create", {"folder": "Web", "filename": "busy.md", "content": "BUSY"}, registry
+    )
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+    lock = FileLock(
+        settings.lock_dir,
+        settings.vault_root / created["created"],
+        relative_name=created["created"],
+    )
+    lock.acquire()
+    try:
+        payload = dispatch(
+            "note_append",
+            {"note": created["created"], "content": "x", "expected_hash": read["hash"]},
+            registry,
+        )
+        assert payload["isError"] is True
+        assert payload["error"]["code"] == "LOCK_BUSY"
+        assert (settings.vault_root / created["created"]).read_text(encoding="utf-8") == "BUSY"
+    finally:
+        lock.release()
+
+
+def test_move_success_relocates_the_note_into_a_new_directory(tools) -> None:
+    """The move success path — the in-lock destination re-check, the hash
+    re-verification, the parent mkdir, os.replace — was never executed either:
+    every move test refused. The move must report both endpoints, remove the
+    source, land identical bytes at the destination, and record the outcome."""
+    registry, settings = tools
+    created = dispatch(
+        "note_create", {"folder": "Web", "filename": "moved.md", "content": "# moved\n"}, registry
+    )
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+    before = (settings.vault_root / created["created"]).read_bytes()
+    destination = "00_Inbox/Web/2026-10/moved.md"  # the directory does not exist yet
+
+    payload = dispatch(
+        "note_move",
+        {
+            "note": created["created"],
+            "destination": destination,
+            "expected_hash": read["hash"],
+        },
+        registry,
+    )
+
+    assert payload.get("isError") is not True, payload
+    assert payload["moved"] == created["created"]
+    assert payload["destination"] == destination
+    assert not (settings.vault_root / created["created"]).exists()
+    assert (settings.vault_root / destination).read_bytes() == before
+    outcome = [
+        record
+        for record in _audit_records(settings)
+        if record["operation"] == "note_move" and record["phase"] == "outcome"
+    ][-1]
+    assert outcome["ok"] is True
+    assert outcome["destination"] == destination
+
+
+def test_move_rechecks_the_destination_inside_the_lock(tools, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The race the destination lock exists for: a concurrent writer creates the
+    destination after the pre-lock check but while the move already holds the
+    target's lock. The in-lock re-check must refuse with INVALID_ARGUMENTS —
+    never os.replace over the competing note — and leave the source untouched.
+    (Simulated by creating the destination inside FileLock.acquire, the only
+    moment a foreign writer could act while the move is committed.)"""
+    registry, settings = tools
+    created = dispatch(
+        "note_create", {"folder": "Web", "filename": "racer.md", "content": "RACER"}, registry
+    )
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+    destination_rel = "00_Inbox/Web/raced.md"
+    destination = settings.vault_root / destination_rel
+    original_acquire = FileLock.acquire
+
+    def acquire_then_race(self: FileLock) -> FileLock:
+        acquired = original_acquire(self)
+        if self.target == destination:
+            # The concurrent writer lands its note while the move holds the
+            # destination's lock.
+            destination.write_text("CONCURRENT\n", encoding="utf-8")
+        return acquired
+
+    monkeypatch.setattr(FileLock, "acquire", acquire_then_race)
+    payload = dispatch(
+        "note_move",
+        {
+            "note": created["created"],
+            "destination": destination_rel,
+            "expected_hash": read["hash"],
+        },
+        registry,
+    )
+    assert payload["isError"] is True
+    assert payload["error"]["code"] == "INVALID_ARGUMENTS"
+    assert destination.read_text(encoding="utf-8") == "CONCURRENT\n"
+    assert (settings.vault_root / created["created"]).read_text(encoding="utf-8") == "RACER"

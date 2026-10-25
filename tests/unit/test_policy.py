@@ -476,9 +476,9 @@ def _can_symlink() -> bool:
 )
 def test_notepath_escape_fallback_triggers_through_a_symlink(tmp_path: Path) -> None:
     """The relative_to fallback ("Path escapes the vault"): a vault-internal
-    symlink that resolves outside the root is the one spelling the earlier
-    guards (absolute, drive-relative, trailing dots) let reach it — plain
-    ".." traversal is intercepted by the trailing-dot guard first."""
+    symlink that resolves outside the root reaches the same containment
+    fallback as plain ".." traversal — neither spelling can be judged by
+    string guards alone."""
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "x.md").write_text("OUT", encoding="utf-8")
@@ -501,6 +501,33 @@ def test_notepath_refuses_a_symlink_that_resolves_to_the_vault_root(tmp_path: Pa
     (root / "self").symlink_to(root, target_is_directory=True)
     with pytest.raises(VaultPathError, match="vault root"):
         NotePath.parse(root, "self")
+
+
+def test_parse_rejects_traversal_by_the_containment_fallback_without_a_symlink(
+    tmp_path: Path,
+) -> None:
+    """A20, escape arm without a symlink: plain ".." traversal is a containment
+    question for resolve()+relative_to, not a Win32 trailing-dot hazard, so it
+    must flow past the segment guard into the fallback at policy.py:214-215
+    and be refused with the escape message."""
+    with pytest.raises(VaultPathError, match="escapes the vault"):
+        NotePath.parse(tmp_path, "../outside.md")
+    with pytest.raises(VaultPathError, match="escapes the vault"):
+        NotePath.parse(tmp_path, "a/../../b.md")
+
+
+def test_parse_rejects_the_vault_root_without_a_symlink(tmp_path: Path) -> None:
+    """A20, vault-root arm without a symlink: "." resolves to the root itself,
+    which names no note — the :216-217 branch must refuse it, and the manifest
+    gate keeps refusing root spellings now that pure-dot segments pass the
+    segment guard."""
+    with pytest.raises(VaultPathError, match="vault root"):
+        NotePath.parse(tmp_path, ".")
+    with pytest.raises(VaultPathError, match="vault root"):
+        NotePath.parse(tmp_path, "./")
+    assert NotePath.is_manifest_safe(".") is False
+    # "./x.md" is vault-relative and non-traversing — the same file as "x.md".
+    assert NotePath.is_manifest_safe("./x.md") is True
 
 
 def test_scope_prefixes_with_an_empty_list_fall_back_to_default_scope() -> None:

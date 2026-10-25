@@ -83,6 +83,12 @@ def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec
             searcher=searcher,
             embedder=embedder,
             lock_dir=settings.lock_dir,
+            # The two index-rebuild lock sites take their window from this kwarg
+            # (see the build_tools signature in tools/registry.py). Omitting it
+            # here silently pinned the window to build_tools' parameter default
+            # and made SB_INDEX_REBUILD_LOCK_STALE_SECONDS a no-op in the
+            # bundled stdio server.
+            index_rebuild_lock_stale_seconds=settings.index_rebuild_lock_stale_seconds,
             vault_root=settings.vault_root,
             is_demo_vault=settings.is_demo_vault,
             degraded_reason=degraded_reason,

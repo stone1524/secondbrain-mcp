@@ -173,8 +173,17 @@ def _has_unaddressable_segment(path: str) -> bool:
     outright instead of trying to guess which file it would end up being.
     (POSIX could carry a literal "dir." name; the ambiguity is exactly why it
     must not travel through here.)
+
+    A segment that is *entirely* dots — "." or ".." — is not a name with
+    trailing dots but a root/traversal spelling; it is decided by the
+    resolve()+relative_to containment check, not here, so the fallback arms
+    stay reachable without a symlink. ("..." is still refused: Win32 cannot
+    materialize it either.)
     """
-    return any(segment != segment.rstrip(". ") for segment in path.split("/"))
+    return any(
+        segment not in (".", "..") and segment != segment.rstrip(". ")
+        for segment in path.split("/")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +218,11 @@ class NotePath:
 
         root_path = Path(root).resolve()
         candidate = (root_path / raw).resolve()
+        return cls._from_resolved(root_path, candidate)
+
+    @classmethod
+    def _from_resolved(cls, root_path: Path, candidate: Path) -> NotePath:
+        """Shared tail of parse() and from_disk(): both arguments resolved."""
         try:
             relative = candidate.relative_to(root_path)
         except ValueError as error:
@@ -217,6 +231,10 @@ class NotePath:
             raise VaultPathError("A note path is required, not the vault root")
 
         rel = relative.as_posix()
+        if _has_unaddressable_segment(rel):
+            raise VaultPathError(
+                "Path segments ending in dots or spaces are not addressable"
+            )
         return cls(root=root_path, rel=rel, key=cls.fold(rel), absolute=candidate)
 
     @staticmethod
@@ -241,12 +259,24 @@ class NotePath:
     @classmethod
     def from_disk(cls, root: Path | str, file: Path | str) -> NotePath:
         """Build from a path discovered on disk; already known to be inside."""
-        root_path = Path(root).resolve()
+        return cls.from_resolved_root(Path(root).resolve(), file)
+
+    @classmethod
+    def from_resolved_root(cls, root_path: Path, file: Path | str) -> NotePath:
+        """from_disk() for a caller already holding ``Path(root).resolve()``.
+
+        The indexer's scan loop resolves the vault root once at construction
+        and walks it; re-resolving the same root for every note was 10k wasted
+        syscalls on Windows — together with the parse()-side duplicate of the
+        same chain, four resolves per note, about a third of a 37s warm scan.
+        Containment is still decided here, by ``relative_to`` against the
+        given root, and the per-file ``resolve()`` keeps symlink escapes on
+        the same code path as parse(): a cost refactor, not a second policy.
+        """
         path = Path(file)
         if not path.is_absolute():
             path = root_path / path
-        relative = path.resolve().relative_to(root_path).as_posix()
-        return cls.parse(root_path, relative)
+        return cls._from_resolved(root_path, path.resolve())
 
     @staticmethod
     def is_manifest_safe(value: object) -> bool:
@@ -264,4 +294,7 @@ class NotePath:
         # _has_unaddressable_segment for why both sides must refuse it.
         if _has_unaddressable_segment(normalized):
             return False
-        return ".." not in PurePosixPath(normalized).parts
+        # Pure-dot segments pass that guard by design; "." folds to an empty
+        # parts tuple and names the vault root, which is still not a note.
+        parts = PurePosixPath(normalized).parts
+        return bool(parts) and ".." not in parts
