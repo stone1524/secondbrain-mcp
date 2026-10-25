@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from secondbrain_mcp.core.audit import AuditLog
-from secondbrain_mcp.core.errors import InvalidArguments
+from secondbrain_mcp.core.errors import GatewayError, InvalidArguments
 from secondbrain_mcp.core.locking import FileLock
 from secondbrain_mcp.services.archive import ArchiveService
 
@@ -74,12 +74,19 @@ def test_list_batches_reports_each_batch_state_and_counts(tmp_path: Path) -> Non
     assert service.list_batches()[0]["restored"] == 1
 
 
-def test_list_batches_skips_unparseable_manifests(tmp_path: Path) -> None:
+def test_list_batches_reports_unreadable_manifests_as_placeholders(tmp_path: Path) -> None:
+    """A35 (discovery side): an unparseable manifest is exactly the batch that
+    restore will refuse, so list_batches must surface it as an "unreadable"
+    placeholder instead of hiding it between the silent skips."""
     service = make_service(tmp_path)
     manifests = service.manifest_root
     manifests.mkdir(parents=True)
     (manifests / "batch-broken.json").write_text("{not json", encoding="utf-8")
-    assert service.list_batches() == []
+    listed = service.list_batches()
+    assert len(listed) == 1
+    assert listed[0]["batch_id"] == "batch-broken"
+    assert listed[0]["state"] == "unreadable"
+    assert listed[0]["entries"] == 0
 
 
 def test_list_batches_is_newest_first_and_honours_the_limit(tmp_path: Path) -> None:
@@ -104,6 +111,32 @@ def test_list_batches_is_newest_first_and_honours_the_limit(tmp_path: Path) -> N
         "batch-20260101000003-x",
         "batch-20260101000002-x",
     ]
+
+
+# ---------- restore on a corrupt manifest (A35) ----------
+
+
+def test_restore_refuses_a_corrupt_manifest_as_invalid_arguments(tmp_path: Path) -> None:
+    """A truncated manifest used to escape restore() as a bare
+    json.JSONDecodeError; it must come out as an InvalidArguments naming the
+    bad manifest file, with recovery advice — for "latest" and the explicit
+    batch_id alike."""
+    service = make_service(tmp_path)
+    manifests = service.manifest_root
+    manifests.mkdir(parents=True)
+    (manifests / "batch-broken.json").write_text(
+        '{"schema_version": 1, "entries": [ TRUNCATED', encoding="utf-8"
+    )
+
+    for batch_id in ("latest", "batch-broken"):
+        with pytest.raises(InvalidArguments, match=r"batch-broken\.json"):
+            service.restore(batch_id, dry_run=True)
+
+    with pytest.raises(GatewayError) as excinfo:
+        service.restore("batch-broken", dry_run=True)
+    assert excinfo.value.code == "INVALID_ARGUMENTS"
+    assert "batch-broken.json" in excinfo.value.message
+    assert excinfo.value.recovery
 
 
 # ---------- in-lock race re-checks (before_move seam) ----------
@@ -175,6 +208,50 @@ def test_oserror_during_the_move_is_a_skip(tmp_path: Path) -> None:
         "status": "skipped",
         "reason": "simulated disk failure",
     }
+
+
+def test_move_records_the_entry_when_destination_stat_fails_after_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A37: os.replace succeeded but destination.stat() failed — the file IS at
+    its destination, so the entry must reach the manifest (size None) and the
+    result must say archived. Writing an empty manifest here stranded a moved
+    file with no rollback record. The manifest produced in this window must
+    then actually roll the file back."""
+    service = make_service(tmp_path)
+    digest = seed_note(service.root, "00_Inbox/Web/note.md")
+    destination = service.root / "98_Archive/Review/manual/note.md"
+
+    original_stat = Path.stat
+
+    def failing_stat(self, *args, **kwargs):
+        if Path(self) == destination:
+            # errno 2 (ENOENT) like the repro: pre-move exists() checks fold
+            # this into "not there yet", the post-move stat() call does not.
+            raise OSError(2, "repro: stat failed right after os.replace")
+        return original_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+    result = service.archive([{"note": "00_Inbox/Web/note.md", "hash": digest}], dry_run=False)
+    monkeypatch.undo()
+
+    assert result["archived"] == 1
+    assert result["results"][0]["status"] == "archived"
+    assert destination.exists()
+
+    manifest = json.loads(
+        (service.manifest_root / f"{result['manifest']}.json").read_text(encoding="utf-8")
+    )
+    assert manifest["state"] == "complete"
+    assert len(manifest["entries"]) == 1
+    assert manifest["entries"][0]["from"] == "00_Inbox/Web/note.md"
+    assert manifest["entries"][0]["size"] is None
+
+    # The manifest matches what is on disk: restore rolls the file back.
+    restored = service.restore(result["manifest"], dry_run=False)
+    assert restored["restored"] == 1
+    assert (service.root / "00_Inbox/Web/note.md").exists()
+    assert not destination.exists()
 
 
 def test_restore_skips_when_the_original_reappears_under_the_lock(tmp_path: Path) -> None:

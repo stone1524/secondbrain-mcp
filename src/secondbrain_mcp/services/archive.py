@@ -214,7 +214,18 @@ class ArchiveService:
                         raise InvalidArguments("archive destination already exists")
                     destination.absolute.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(path.absolute, destination.absolute)
-                moved.append({**entry, "size": destination.absolute.stat().st_size})
+                # os.replace has succeeded: the move is durable whatever happens
+                # next, so the entry must reach the manifest. Falling through to
+                # the except below on a stat failure wrote an empty manifest for
+                # a file already at its destination — no rollback record, and
+                # the caller told the move never happened (A37). Size is
+                # best-effort metadata: a failed stat records None instead of
+                # dropping the entry.
+                try:
+                    size = destination.absolute.stat().st_size
+                except OSError:
+                    size = None
+                moved.append({**entry, "size": size})
                 results.append(
                     {
                         "note": entry["from"],
@@ -257,7 +268,26 @@ class ArchiveService:
         outcome: dict,
     ) -> dict:
         manifest_path = self._resolve_manifest(batch_id)
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            # A truncated or corrupt manifest cannot be rolled back safely, and
+            # a bare JSONDecodeError here escaped as an unhandled crash while
+            # list_batches hid the very same file (A35): discovery said nothing
+            # and restore exploded. Both sides now surface the same refusal,
+            # naming the file, with a recovery instruction. ValueError covers
+            # JSONDecodeError and undecodable bytes alike. The message is
+            # MCP-visible and the manifest is untrusted input, so the
+            # parenthetical carries only the exception type name plus the same
+            # bounded summary list_batches uses — str(OSError) embeds the
+            # absolute file path and str(UnicodeDecodeError) quotes bytes from
+            # the file itself; raw exception text never crosses the boundary.
+            raise InvalidArguments(
+                f"Archive manifest is unreadable: {manifest_path.name}"
+                f" ({_manifest_error_field(error)})",
+                "Inspect or repair the manifest file under 98_Archive/.manifests;"
+                " an unparseable manifest cannot be rolled back automatically",
+            ) from error
         # The Node auto-archiver's manifests carry no schema_version at all.
         # Requiring the stamp refused every one of them — the nightly job
         # archived, and the no-delete guarantee's rollback half silently died
@@ -414,7 +444,25 @@ class ArchiveService:
         for file in sorted(self.manifest_root.glob("batch-*.json"), reverse=True)[:limit]:
             try:
                 manifest = json.loads(file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError) as error:
+                # Discovery must not hide what restore refuses: an unreadable
+                # manifest is exactly the batch that cannot be rolled back, so
+                # it surfaces as a placeholder instead of a silent skip (A35).
+                # The error text is MCP-visible and the manifest is untrusted
+                # input: str(OSError) embeds the absolute file path and
+                # str(UnicodeDecodeError) quotes bytes from the very file it
+                # failed to read. Only the type name plus a structural summary
+                # (no content, no paths) may cross the boundary.
+                batches.append(
+                    {
+                        "batch_id": file.stem,
+                        "at": None,
+                        "state": "unreadable",
+                        "entries": 0,
+                        "restored": 0,
+                        "error": _manifest_error_field(error),
+                    }
+                )
                 continue
             batches.append(
                 {
@@ -517,3 +565,26 @@ def _rewrite_manifest(path: Path, *, state: str, entries: list[dict]) -> None:
     manifest["entries"] = entries
     manifest["finalised_at"] = datetime.now(timezone.utc).isoformat()
     write_atomic(path, json.dumps(manifest, ensure_ascii=False, indent=2))
+
+
+def _manifest_error_field(error: Exception) -> str:
+    """Type name plus a bounded, content-free summary for an unreadable manifest.
+
+    This string is MCP-visible (list_batches' ``error`` field) while the
+    manifest it describes is untrusted input: ``str(OSError)`` embeds the
+    absolute file path, and ``str(UnicodeDecodeError)`` quotes the offending
+    bytes from the very file it failed to read. Only the exception type name
+    and structural position information are reported — never content, never
+    paths.
+    """
+    name = type(error).__name__
+    if isinstance(error, json.JSONDecodeError):
+        return f"{name}: line {error.lineno} column {error.colno} (char {error.pos})"
+    if isinstance(error, UnicodeDecodeError):
+        return f"{name}: {error.reason} (bytes {error.start}-{error.end})"
+    if isinstance(error, OSError):
+        summary = f"errno {error.errno}"
+        if error.strerror:
+            summary = f"{summary}: {error.strerror}"
+        return f"{name}: {summary}"
+    return name

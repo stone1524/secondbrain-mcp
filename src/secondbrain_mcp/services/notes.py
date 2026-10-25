@@ -21,7 +21,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,6 +44,44 @@ METADATA_FIELDS = frozenset(
     {"status", "tags", "updated_at", "agent_generated", "confidence", "state", "last_verified"}
 )
 UNTRUSTED = "untrusted_note"
+# Windows cannot materialize a single path component longer than 255 UTF-16
+# code units; the refusal arrives as a raw OSError at the os.open/os.replace
+# call, and dispatch() only catches GatewayError — so an overlong filename
+# used to reach the wire as the SDK's opaque "Error executing tool" instead
+# of a structured refusal the caller could act on.
+MAX_COMPONENT_UTF16_UNITS = 255
+
+
+def assert_component_lengths(rel: str) -> None:
+    """Refuse any vault-relative component over the per-component limit.
+
+    The count is in UTF-16 units, not Python code points: 128 astral
+    characters are 256 units and exactly as unaddressable as 300 ASCII ones.
+    """
+    for component in rel.split("/"):
+        units = len(component) + sum(1 for char in component if ord(char) > 0xFFFF)
+        if units > MAX_COMPONENT_UTF16_UNITS:
+            raise InvalidArguments(
+                f"Path component '{component[:64]}' is {units} UTF-16 units, over "
+                f"the {MAX_COMPONENT_UTF16_UNITS}-unit per-component limit",
+                f"Shorten the name so every path component stays within "
+                f"{MAX_COMPONENT_UTF16_UNITS} UTF-16 units",
+            )
+
+
+def utf16_truncate(text: str, max_units: int) -> str:
+    """Cut ``text`` so it fits ``max_units`` UTF-16 units, never splitting a pair.
+
+    The cut is char-boundary-aware because a lone surrogate in a filename raises
+    UnicodeEncodeError at the os call; an astral character is 2 units, an ASCII
+    one 1.
+    """
+    units = 0
+    for position, char in enumerate(text):
+        units += 2 if ord(char) > 0xFFFF else 1
+        if units > max_units:
+            return text[:position]
+    return text
 
 
 def read_preserving_newlines(path: Path) -> str:
@@ -100,28 +137,36 @@ class NoteService:
                 "trust": UNTRUSTED,
             }
         except GatewayError as error:
-            self._read_outcome(note, ok=False, error=error.code)
+            self._read_outcome(note, ok=False, error=error.code, body_failed=True)
             raise
         except LockConflictError:
-            self._read_outcome(note, ok=False, error="LOCK_BUSY")
+            self._read_outcome(note, ok=False, error="LOCK_BUSY", body_failed=True)
             raise
         except Exception:
-            self._read_outcome(note, ok=False, error="INTERNAL")
+            self._read_outcome(note, ok=False, error="INTERNAL", body_failed=True)
             raise
-        self._read_outcome(payload["note"], ok=True, error=None, total_length=total)
+        self._read_outcome(
+            payload["note"], ok=True, error=None, body_failed=False, total_length=total
+        )
         return payload
 
-    def _read_outcome(self, note: str, *, ok: bool, error: str | None, **extra) -> None:
+    def _read_outcome(
+        self, note: str, *, ok: bool, error: str | None, body_failed: bool, **extra
+    ) -> None:
         details = dict(extra)
         if error:
             details["error"] = error
         # While an exception is already propagating, a failing audit write
         # must not replace the caller's actual error (mirrors core.audit); on
         # the success path an audit failure is a real failure and propagates.
+        # Which case we are in is passed in explicitly: the previous
+        # `sys.exc_info()[0] is None` probe was evaluated *inside* this
+        # handler, where exc_info is never None, so the propagate arm was
+        # dead code and the success path silently swallowed audit failures.
         try:
             self.audit.record("note_read", note, phase="outcome", ok=ok, **details)
         except Exception:
-            if sys.exc_info()[0] is None:
+            if not body_failed:
                 raise
 
     def list(
@@ -226,6 +271,9 @@ class NoteService:
         destination = self.root / "00_Inbox" / folder / safe_name
         path = NotePath.from_disk(self.root, destination)
         path.assert_writable()
+        # Before any filesystem work: both branches below end in raw os calls
+        # whose overlong-component failure escapes dispatch unstructured.
+        assert_component_lengths(path.rel)
         # An overwrite is a mutation of existing content and therefore obeys the
         # same contract as append/patch/meta/move: hash required, re-verified
         # under the lock. The production gateway accepted `overwrite: true` as a
@@ -256,10 +304,17 @@ class NoteService:
                 handle = os.open(path.absolute, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
                 # Production hard-failed here, so a re-run could never recover.
-                stem = path.absolute.stem
+                # The candidate carries "-{index}" on top of the caller's stem,
+                # so a name that passed the gate on its own (a 252-unit stem is
+                # 255 units with ".md") can overflow the component limit here,
+                # and that refusal arrived as a raw OSError [Errno 22] escaping
+                # dispatch. Truncate the stem per candidate so the suffix always
+                # fits; stems within the reserve keep their exact "-2" name.
                 suffix = path.absolute.suffix
                 index = 2
                 while True:
+                    room = MAX_COMPONENT_UTF16_UNITS - len(suffix) - len(f"-{index}")
+                    stem = utf16_truncate(path.absolute.stem, room)
                     candidate = path.absolute.with_name(f"{stem}-{index}{suffix}")
                     try:
                         handle = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -491,6 +546,9 @@ class NoteService:
         source = self._existing(note)
         self._require_hash(expected_hash)
         target = self._writable(destination)
+        # The destination is refused before its lock or os.replace: a component
+        # over the limit fails there with a raw OSError, not a contract error.
+        assert_component_lengths(target.rel)
         if target.absolute.exists():
             raise InvalidArguments(
                 "Destination already exists", "Choose a path that does not yet exist"

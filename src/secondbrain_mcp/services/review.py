@@ -57,8 +57,33 @@ class ReviewService:
     def _persona_candidates(self) -> list[dict]:
         file = self.root / PERSONA_CANDIDATES
         if not file.exists():
-            return []
-        content = file.read_text(encoding="utf-8")
+            # A missing file is a state worth reporting (same reasoning as
+            # cleanup_scan_missing): returning [] silently hid the fact that
+            # persona decisions have nowhere recorded.
+            return [
+                {
+                    "kind": "persona_candidates_missing",
+                    "summary": "Persona candidates file has not been created",
+                    "source": PERSONA_CANDIDATES,
+                    "age_days": None,
+                    "action": "Create it with note_create when a persona candidate is proposed",
+                }
+            ]
+        try:
+            content = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # A user-editable file saved in the wrong encoding used to crash
+            # the whole queue with a bare UnicodeDecodeError; report it so the
+            # rest of the queue stays reachable.
+            return [
+                {
+                    "kind": "persona_candidates_invalid",
+                    "summary": "Persona candidates file is not valid UTF-8",
+                    "source": PERSONA_CANDIDATES,
+                    "age_days": None,
+                    "action": "Re-save it as UTF-8, then re-run review_queue",
+                }
+            ]
         updated = _frontmatter_value(content, "updated_at")
         age = _age_days(updated)
         return [
@@ -96,12 +121,41 @@ class ReviewService:
                 }
             ]
         try:
-            data = json.loads(file.read_text(encoding="utf-8"))
+            raw = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            # Same guard as _persona_candidates: the nightly collector's output
+            # is machine-written, but a bad encoding must not take the queue
+            # down with a bare exception.
+            return [
+                {
+                    "kind": "cleanup_scan_invalid",
+                    "summary": "Cleanup candidate file is not valid UTF-8",
+                    "source": CLEANUP_LATEST,
+                    "age_days": None,
+                    "action": "Re-run the nightly collector",
+                }
+            ]
+        try:
+            data = json.loads(raw)
         except json.JSONDecodeError:
             return [
                 {
                     "kind": "cleanup_scan_invalid",
                     "summary": "Cleanup candidate file is not valid JSON",
+                    "source": CLEANUP_LATEST,
+                    "age_days": None,
+                    "action": "Re-run the nightly collector",
+                }
+            ]
+        if not isinstance(data, dict):
+            # Valid JSON is not enough: the file is untrusted input and the
+            # collector writes an object, but a list (or any other shape)
+            # crashed queue() with a bare AttributeError at data.get — the
+            # sibling arm of the decode guard above. Same structured refusal.
+            return [
+                {
+                    "kind": "cleanup_scan_invalid",
+                    "summary": "Cleanup candidate file is not a JSON object",
                     "source": CLEANUP_LATEST,
                     "age_days": None,
                     "action": "Re-run the nightly collector",
