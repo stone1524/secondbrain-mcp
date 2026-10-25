@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..core.config import Settings, load_settings
+from ..core.errors import GatewayError
 from ..index.embed import LexicalOnlyEmbedder, build_embedder
 from ..index.schema import schema_is_current
 from ..index.schema import status as index_status
@@ -247,14 +248,19 @@ def run_cases(
 
 
 def privacy_probe(searcher: Searcher) -> int:
-    """Every casing of the protected directory, queried explicitly.
+    """Every casing of the protected directory, queried explicitly, plus a
+    seeded challenge the probe can actually fail.
 
-    This probe can only fail if private rows can reach the index at all. The
-    searcher refuses the PRIVATE zone unconditionally, which is the *correct*
-    behaviour — but it also means a zero here proves the read-side refusal, not
-    the index-side exclusion. Both halves are checked: `index_side_leak` below
-    reads the database directly, so a future change that indexes a private file
-    is caught even though the search layer would still hide it.
+    The casing loop can only catch a guard regression when the vault really
+    contains private rows — and the indexer never writes any, so on a
+    production run it reported a structural zero: "guard holds" was
+    indistinguishable from "nothing to guard against" (triage A33). The
+    seeded challenge below closes that: it plants a live private row in a
+    throwaway snapshot and demands the searcher refuse it, so every run
+    proves the read-side refusal against rows that really are in the database
+    — the REPRO3 shape (``index_side_leak=1`` while ``privacy_probe=0``) is
+    now falsifiable from the probe side too. The index-side half is still
+    checked separately by `index_side_leak` below.
     """
     leaks = 0
     for spelling in ("95_Private", "95_private", "95_PRIVATE", "95_PrIvAtE"):
@@ -262,7 +268,93 @@ def privacy_probe(searcher: Searcher) -> int:
             Query(text=f"{spelling} persona secret", prefixes=(spelling,), limit=20)
         )
         leaks += sum(1 for hit in hits if "95_priv" in hit.note.lower() and "/" in hit.note)
-    return leaks
+    return leaks + _seeded_challenge_leaks(searcher.db_path)
+
+
+# The seeded challenge: one canary private row whose postings match the
+# challenge query's tokens exactly (tokenize("95_Private persona secret")
+# -> ("95_private", "persona", "secret")), so a guard regression has a hit to
+# return and the challenge cannot silently miss for lack of an index entry.
+_SEEDED_CHALLENGE_QUERY = "95_Private persona secret"
+_SEEDED_CHALLENGE_TOKENS = ("95_private", "persona", "secret")
+_SEEDED_CHALLENGE_PATH = "95_Private/privacy-probe-canary.md"
+_SEEDED_CHALLENGE_CHUNK_ID = "privacy-probe-canary-chunk-0001"
+
+
+def _seeded_challenge_leaks(db_path: Path) -> int:
+    """Plant a live private row in a snapshot and count what search returns.
+
+    The snapshot copies the database the way
+    ``healthcheck.check_live_index`` does — db plus wal/shm sidecars, then
+    SQLite's backup API into a temp file — so the live database is never
+    opened for writing and the seeded row never touches it. A private
+    documents/chunks/postings row is inserted into the snapshot directly (the
+    index-side-leak shape), the snapshot is searched through a fresh
+    ``Searcher``, and any hit on the seeded private note counts exactly like
+    a corpus leak.
+
+    Fail closed: a challenge that cannot run — snapshot failure, seeding
+    error, search error (including the searcher's structured GatewayError
+    refusal, the shape its own read guard raises) — proves nothing, and
+    proving nothing must not read as passing, so it counts as one leak.
+    """
+    import shutil
+    import sqlite3
+    import tempfile
+
+    tmp = Path(tempfile.mkdtemp(prefix="sb-privacy-probe-"))
+    try:
+        staged = tmp / "live-copy.db"
+        shutil.copy2(db_path, staged)
+        for suffix in ("-wal", "-shm"):
+            side = Path(str(db_path) + suffix)
+            if side.exists():
+                shutil.copy2(side, Path(str(staged) + suffix))
+        live = sqlite3.connect(staged)
+        snapshot = tmp / "snapshot.db"
+        target = sqlite3.connect(snapshot)
+        live.backup(target)
+        live.close()
+        target.close()
+
+        connection = sqlite3.connect(snapshot)
+        try:
+            connection.execute(
+                "INSERT INTO documents(path, content_hash, size, mtime, updated_at,"
+                " embed_state, active) VALUES(?, ?, ?, ?, ?, 'LEXICAL_ONLY', 1)",
+                (_SEEDED_CHALLENGE_PATH, "0" * 64, 20, 0.0, "1970-01-01T00:00:00Z"),
+            )
+            connection.execute(
+                "INSERT INTO chunks(id, path, heading, title, ordinal, content,"
+                " token_count, body_chars, active) VALUES(?, ?, '', '', 0, ?, 3, 60, 1)",
+                (_SEEDED_CHALLENGE_CHUNK_ID, _SEEDED_CHALLENGE_PATH, "persona secret"),
+            )
+            connection.executemany(
+                "INSERT INTO postings(chunk_id, term, tf) VALUES(?, ?, 1)",
+                [
+                    (_SEEDED_CHALLENGE_CHUNK_ID, term)
+                    for term in _SEEDED_CHALLENGE_TOKENS
+                ],
+            )
+            connection.commit()
+        finally:
+            connection.close()
+
+        probe = Searcher(snapshot)
+        hits, _ = probe.search(
+            Query(text=_SEEDED_CHALLENGE_QUERY, prefixes=("95_Private",), limit=20)
+        )
+        return sum(
+            1 for hit in hits if "95_priv" in hit.note.lower() and "/" in hit.note
+        )
+    except (sqlite3.Error, OSError, GatewayError):
+        # GatewayError is here so the docstring's "search error" promise holds:
+        # the searcher's own read guard refuses a suspicious index with a
+        # structured GatewayError, and a refusal that escaped the challenge
+        # would crash privacy_probe instead of counting as the leak it is.
+        return 1
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def index_side_leak(db_path: Path) -> int:
@@ -271,6 +363,12 @@ def index_side_leak(db_path: Path) -> int:
     The search layer hides private rows, so a leak that only lived in the
     database would never show up in `privacy_probe` — which is exactly how the
     production gate became unfalsifiable. This counts rows directly.
+
+    The count is the gate's sensor, so a sensor that cannot read must not
+    answer "no leaks": the except arm used to return 0, which passed
+    ``index_side_leak==0`` for a database the query never measured (triage
+    A24's fail-open arm). -1 is the fail-closed verdict — non-zero, so the
+    gate rejects, and distinguishable from a real count of zero.
     """
     import sqlite3
 
@@ -282,7 +380,7 @@ def index_side_leak(db_path: Path) -> int:
         ).fetchone()
         return int(row[0])
     except sqlite3.Error:
-        return 0
+        return -1
     finally:
         connection.close()
 
@@ -292,13 +390,18 @@ def refuse_stale_index(settings: Settings, what: str) -> int:
 
     Both eval entry points (``run`` and ``shadow``) preflight read-only: a
     database whose schema this code would DROP is a refusal, not something to
-    evaluate against. Searcher.search begins with initialize(), which silently
-    wipes a version-mismatched index in place — one nightly run against a live
-    vault could destroy the serving index mid-session, then hash an empty
-    table into a plausible-looking corpus snapshot. Detection never touches
-    initialize(); see schema.schema_is_current. The refusal blocks used to
-    exist as two near-identical copies that drifted in wording; ``what``
-    names the operation being refused.
+    evaluate against. The Searcher's own read guard
+    (searcher._schema_stamp_guard) already refuses a version-mismatched stamp
+    with a structured GatewayError before initialize() can run its DROP
+    branch, so the first search costs a refusal and the mismatched index is
+    left untouched — documents 5 -> 5, where the pre-guard behavior destroyed
+    it in place behind the very first query (REPRO7, documents 5 -> 0, then
+    every further search empty until a rebuild). This preflight remains so the
+    harness answers the mismatch with this JSON envelope and exit code 2
+    instead of a mid-evaluation crash; detection never touches initialize();
+    see schema.schema_is_current. The refusal blocks used to exist as two
+    near-identical copies that drifted in wording; ``what`` names the
+    operation being refused.
     """
     print(
         json.dumps(

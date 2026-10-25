@@ -143,6 +143,17 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
     scored = [item for item in comparisons if item.expected]
     old_correct = sum(1 for item in scored if item.old_correct)
     new_correct = sum(1 for item in scored if item.new_correct)
+    # Fail closed on an old side that produced no data. When the Node half
+    # cannot run at all (node missing, hub path wrong — the usual CI
+    # condition) every scored row keeps old=[], so old_correct pins at 0 and
+    # `new_correct >= old_correct` passed vacuously: the switch decision this
+    # gate exists for was made with no comparison behind it. A scored query
+    # whose old side errored is no evidence, and no evidence must not read as
+    # passing; an old side that merely answers wrongly still scores normally.
+    old_side_failed = any(item.old_error for item in scored)
+    correctness_passed = (not scored) or (
+        not old_side_failed and new_correct >= old_correct
+    )
     report = {
         "queries": len(comparisons),
         "mean_jaccard_overlap": round(mean_overlap, 4),
@@ -157,8 +168,8 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
             # required 80% set overlap, but that treats every difference from the
             # old ranking as drift — including the cases where the old ranking was
             # wrong and the new one is right. Overlap is reported as a warning.
-            "correctness_passed": (not scored) or new_correct >= old_correct,
-            "passed": (not scored) or new_correct >= old_correct,
+            "correctness_passed": correctness_passed,
+            "passed": correctness_passed,
         },
         "details": [
             {
