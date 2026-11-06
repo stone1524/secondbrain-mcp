@@ -106,6 +106,16 @@ python -m secondbrain_mcp.eval.run --cases eval/cases-dev.json --semantic
 五道门禁，每一道都能真的失败：`recall@5 ≥ 0.85`（标题派生用例口径；零重叠探针 `no_shared_term` 由下述 semantic 门与 by_category 读数单独承担，headline recall 仍计全量）、`semantic rank-1 wins ≥ 1`（仅在 `--semantic` 下生效，词法模式报告为 not-applicable 而不是静默通过；CI 无模型缓存、从不跑 `--semantic`，向量通道在 CI 口径中为 uncovered）、`null vectors == 0`、`privacy leakage == 0`（读侧四种拼写探测）、`index_side_leak == 0`（直接读库，抓读侧门禁看不见的入库泄漏）。CI 会先建 demo 索引，再跑门禁与部署契约检查，并再生成 `eval/cases-dev.json` 与提交版本比对（用例文件不得滞后 policy 变更）。
 当前结果与旧系统的对照见 [docs/evaluation.md](docs/evaluation.md)。
 
+## 开发方式：AI 结对 + 测试门禁
+
+本仓库以「AI agent 结对 + 人工把关」的方式开发：agent 负责起草与重构，人负责审查与取舍，所有提交前必须通过同一组门禁——
+
+- `pytest -q`：357 条用例（单元 + 对抗 + MCP stdio 端到端），本地实跑通过才允许提交
+- `ruff` 静态检查
+- GitHub Actions：双平台 × 双版本矩阵，main 分支保留全矩阵通过记录（2026.10.20 Run 5 可查）
+
+38 次提交均由本人逐个确认——AI 提升的是速度，边界与取舍仍由人决定。这也是本项目主题（让 AI 安全地参与真实工作）在开发过程本身上的实践。
+
 ## License
 
 MIT
