@@ -1,0 +1,154 @@
+"""Unit tests for index/graph.py and SQLite document_meta persistence."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from secondbrain_mcp.index.graph import (
+    extract_section,
+    extract_tags,
+    extract_wikilinks,
+    link_matches_target,
+    parse_frontmatter,
+)
+from secondbrain_mcp.index.indexer import index_vault
+
+
+def test_parse_frontmatter_handles_scalars_inline_lists_and_multiline_lists() -> None:
+    content = (
+        "---\n"
+        'status: "confirmed"\n'
+        "type: research-report\n"
+        "updated_at: 2026-10-20\n"
+        "agent_generated: true\n"
+        "confidence: 0.95\n"
+        "tags: [Review, PCB/Design, 'second-brain']\n"
+        "aliases:\n"
+        "  - 别名一\n"
+        "  - 别名二\n"
+        "---\n\n"
+        "# 正文标题\n\n内容。\n"
+    )
+    fm = parse_frontmatter(content)
+    assert fm["status"] == "confirmed"
+    assert fm["type"] == "research-report"
+    assert fm["updated_at"] == "2026-10-20"
+    assert fm["agent_generated"] is True
+    assert fm["confidence"] == 0.95
+    assert fm["tags"] == ["Review", "PCB/Design", "second-brain"]
+    assert fm["aliases"] == ["别名一", "别名二"]
+
+
+def test_extract_tags_merges_frontmatter_and_body_ignoring_code_and_urls() -> None:
+    content = (
+        "---\n"
+        "tags: [Review, #Inbox]\n"
+        "---\n\n"
+        "# 标题不是标签\n\n"
+        "正文里有 #Architecture 和中文标签 #第二大脑/优化，还有 URL https://example.com/a#anchor 不算标签。\n"
+        "行内代码 `#not_a_tag` 以及纯数字 #123 也不算。\n"
+        "```python\n"
+        "# 注释不是标签\n"
+        "x = '#also_not_a_tag'\n"
+        "```\n"
+    )
+    tags = extract_tags(content)
+    assert tags == ["architecture", "inbox", "review", "第二大脑/优化"]
+
+
+def test_extract_wikilinks_normalizes_targets_and_ignores_embeds_and_code() -> None:
+    content = (
+        "参考 [[10_Notes/watering-schedule.md|浇水计划]] 与 [[PCB-Standard#阶段门|阶段门]]。\n"
+        "同页锚点 [[#本地小节]] 与图片 ![[diagram.png]] 不计入笔记出链。\n"
+        "代码块里的 `[[fake-inline]]` 和:\n"
+        "```\n"
+        "[[fake-fenced]]\n"
+        "```\n"
+        "以及重复引用 [[watering-schedule]]。\n"
+    )
+    links = extract_wikilinks(content)
+    assert links == ["10_Notes/watering-schedule", "PCB-Standard", "watering-schedule"]
+
+
+def test_link_matches_target_by_rel_path_or_stem_case_insensitively() -> None:
+    target = "10_Notes/Watering-Schedule.md"
+    assert link_matches_target("10_Notes/watering-schedule", target) is True
+    assert link_matches_target("watering-schedule", target) is True
+    assert link_matches_target("Watering-Schedule.md", target) is True
+    assert link_matches_target("20_Areas/watering-schedule", target) is False
+    assert link_matches_target("other-note", target) is False
+
+
+def test_extract_section_slices_heading_with_subsections() -> None:
+    content = (
+        "---\nstatus: confirmed\n---\n\n"
+        "# 总标题\n\n导言。\n\n"
+        "## 阶段门\n\n阶段说明第一行。\n\n"
+        "### 子阶段 A\n\n子阶段细节。\n\n"
+        "## 下一个同级节\n\n后续内容。\n"
+    )
+    sliced = extract_section(content, "阶段门")
+    assert sliced is not None
+    heading, text = sliced
+    assert heading == "阶段门"
+    assert "阶段说明第一行。" in text
+    assert "### 子阶段 A" in text
+    assert "子阶段细节。" in text
+    assert "下一个同级节" not in text
+    assert extract_section(content, "不存在的章节") is None
+
+
+def test_indexer_populates_and_backfills_document_meta_table(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    (vault / "95_Private").mkdir(parents=True)
+    (vault / "10_Notes/a.md").write_text(
+        "---\nstatus: confirmed\ntype: decision\ntags: [arch]\n---\n\n"
+        "# Note A\n\nLinks to [[10_Notes/b|Note B]] and has #perf tag.\n",
+        encoding="utf-8",
+    )
+    (vault / "10_Notes/b.md").write_text(
+        "---\nstatus: inbox\n---\n\n# Note B\n\nBody text.\n",
+        encoding="utf-8",
+    )
+    (vault / "95_Private/secret.md").write_text(
+        "---\nstatus: secret\ntags: [leak]\n---\n\n# Secret\n\n[[10_Notes/b]]\n",
+        encoding="utf-8",
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = {
+            row["path"]: row
+            for row in conn.execute("SELECT * FROM document_meta").fetchall()
+        }
+        assert "95_Private/secret.md" not in rows
+        assert "10_Notes/a.md" in rows
+        row_a = rows["10_Notes/a.md"]
+        assert row_a["status"] == "confirmed"
+        assert row_a["note_type"] == "decision"
+        assert json.loads(row_a["tags_json"]) == ["arch", "perf"]
+        assert json.loads(row_a["outlinks_json"]) == ["10_Notes/b"]
+
+        # Simulate legacy DB missing a document_meta row: warm scan must detect and backfill it
+        conn.execute("DELETE FROM document_meta WHERE path = '10_Notes/a.md'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    report = index_vault(vault, db)
+    assert report.indexed == 1
+
+    conn = sqlite3.connect(db)
+    try:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM document_meta WHERE path = '10_Notes/a.md'"
+        ).fetchone()[0]
+        assert count == 1
+    finally:
+        conn.close()
