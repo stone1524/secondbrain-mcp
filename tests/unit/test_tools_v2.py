@@ -1012,22 +1012,24 @@ def test_archive_refuses_a_stale_hash(tools) -> None:
 
 def test_a_write_marks_the_index_dirty(tools) -> None:
     """The audit's highest-impact finding: a note created a second ago was
-    reported as no_match_in_scope, which reads as 'you never wrote this'."""
+    reported as no_match_in_scope, which reads as 'you never wrote this'.
+    P1-2 sharpened the contract: the marker names the changed path, so the
+    next search re-indexes exactly it instead of walking the vault."""
     registry, settings = tools
     dispatch("index_rebuild", {}, registry)
-    marker = settings.state_root / "index-dirty"
-    assert not marker.exists()
+    markers = settings.rag_db.parent / "index-dirty-paths"
+    assert not markers.exists()
 
     dispatch(
         "note_create",
         {"folder": "Conversations", "filename": "fresh.md", "content": "# 拓扑绝缘体\n\n新概念\n"},
         registry,
     )
-    assert marker.exists()
+    assert list(markers.glob("*.marker")), "the write must drop a per-path marker"
 
     payload = dispatch("search", {"query": "拓扑绝缘体"}, registry)
     assert payload["hits"], payload
-    assert not marker.exists()
+    assert not list(markers.glob("*.marker")), "the search must consume the marker"
 
 
 # ---------- regression: fixes from the v0.2 review ----------

@@ -9,9 +9,11 @@ adapters/   mcp_stdio.py, cli.py        只做协议转换
     ↓
 tools/      registry.py                 参数 schema、错误映射
     ↓
+contracts/  responses.py                每工具单 Pydantic outputSchema 强契约
+    ↓
 services/   notes, archive, review      用例编排
     ↓
-index/      indexer, searcher, text, embed, schema
+index/      indexer, searcher, graph, text, embed, schema
     ↓
 core/       policy, locking, atomic, audit, errors, config
 ```
@@ -47,6 +49,7 @@ chunks(id PK, path, heading, title, ordinal, content, token_count, body_chars, a
 postings(chunk_id, term, tf)                    -- 倒排索引
 embeddings(chunk_id PK, fingerprint, dim, vector)
 model_meta(fingerprint PK, model_name, dim, revision, prefix_scheme, created_at)
+document_meta(path PK, status, note_type, tags_json, outlinks_json, frontmatter_json)
 meta(key PK, value)
 ```
 
@@ -98,3 +101,17 @@ meta(key PK, value)
 ## 与同类项目的差异
 
 多数 Obsidian MCP 工具只做「读」。本项目的重心是**受控的写**：哈希锁、审计、无删除归档，让 agent 能长期协作而不毁库。另一个差异是检索质量用可失败的评测门禁验收，而不是靠体感——见 `docs/evaluation.md`。
+
+## AI 提效契约（v0.3 一步取证、图谱索引与热路径）
+
+| 机制 | 解决的 AI 痛点 | 实现锚点 |
+|---|---|---|
+| `search(include_content=True)` | 把「1 次 search + N 次 note_read」压缩为 1 轮调用；返回全文 `content`、`frontmatter`、`tags`、`outlinks` 与可直接用于写操作的 `content_hash` | `tools/registry.py` `_enrich_search_hits` |
+| `search` 结构化与反链过滤 | 支持 `tags`、`status`、`note_type`、`updated_after`、`updated_before`、`links_to`（含 `query=""` 纯结构化/反链查询），直接查 SQLite `document_meta`，0 磁盘遍历 | `index/graph.py` `matching_metadata_paths` |
+| `note_read(section=..., notes=[...], include_links=True)` | `section` 按标题切片省 80%+ 上下文 Token 且仍返回全文 `hash`；`notes` 单次 RPC 批量读多篇；`include_links` 从 SQLite 查出双链/反链/标签 | `services/notes.py` `NoteService.read` |
+| `note_patch(operations=[...])` | 单次调用按序原子应用多处修改，合并生成 1 份 diff，把 N 轮 preview/apply 压为 1 轮 | `services/notes.py` `NoteService.patch` |
+| `Indexer._scan` `(size, mtime)` 快路径 + 单连接查询 | 未变更文件跳过 `read_bytes` + SHA-256；`initialize` 命中当前 stamp 跳过 45 行 DDL；单次 `search` 连接数从 4~5 次降至 ≤2 次 | `index/indexer.py`, `index/schema.py`, `index/searcher.py` |
+| `note_list` / `_enrich_search_hits` / 结构化过滤全部走 `document_meta` | 标签聚合、一步取证元数据复用、六类结构化/反链过滤均查 SQLite（`Searcher._meta_rows` 按 `(schema_version, generation)` 同代缓存，重复查询 0 SQL 全扫描、0 磁盘读） | `index/graph.py` `load_tags_map` / `load_active_meta_rows`, `index/searcher.py` `_meta_rows` |
+| 路径级脏标记 + `Indexer.rebuild_paths` | 单文件写（create/append/patch/meta/move）只标记受影响路径，下一次 `search` 在 index-rebuild 锁下只重建这几个文件（含大小写重命名的旧拼写退役），免除写后全库 `os.walk`；旧库缺 `document_meta` 行时由 `backfill_document_meta` 仅补元数据（不重分块、不重嵌入） | `tools/registry.py` `_mark_index_dirty_paths`, `index/indexer.py` `rebuild_paths` |
+| `note_read(outline_only=True)` + 摘录命中词居中 | 大笔记先花 ~50 Token 读标题树（含每节字数）再精准 `section` 切片；长 chunk 的 `excerpt` 以首个命中词为中心开窗，摘录不再丢掉命中词 | `index/graph.py` `extract_outline`, `index/searcher.py` `_fuse` |
+

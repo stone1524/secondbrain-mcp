@@ -1,4 +1,25 @@
-# 发布说明草稿 —— v0.2.0
+# 发布说明草稿 —— v0.3（AI 提效与图谱检索）
+
+> 状态：**草稿**。本文件前半部（v0.2.0 部分）为历史核对记录；文末「v0.3 第二批」覆盖 2026-11-21 的 P0/P1 闭环改动。
+
+## v0.3 第二批（P0/P1 性能与提效闭环，2026-11-21）
+
+全部改动均先 RED 后 GREEN（新增 41 条测试），全量 `pytest -q` 398 passed / 2 skipped，`ruff` 零告警：
+
+1. **`document_meta` 全链路快路径**：`note_list` 标签聚合、`search(include_content=true)` 的元数据复用、六类结构化/反链过滤全部查 SQLite，0 磁盘扫描；`Searcher._meta_rows` 按 `(schema_version, generation)` 同代缓存，同代重复过滤 0 SQL 全表扫描（测试以 SQLite trace 钉死）。
+2. **`include_content` 长度护栏**：单篇正文截断至 50k 字符并显式标记 `content_truncated`；`content_hash` 始终为全文摘要，写操作零额外往返。
+3. **旧库升级臂**：`_probe_index_health` 检出 active 文档多于 `document_meta` 行时（表存在前的旧库），`Indexer.backfill_document_meta` 仅补元数据——不重分块、不重嵌入——并在 `index_note` 中显式说明。
+4. **路径级增量脏标记**：`note_create/append/patch/meta/move` 只写受影响路径的 per-path 标记（O_CREAT|O_EXCL 独立文件，多进程无交错）；写后首次 `search` 走 `Indexer.rebuild_paths` 只重建变更文件，免除全库 `os.walk`（测试钉死 `_walk` 调用数为 0）；preview 不再标记；锁被占用时如实返回部分结果并保留标记。
+5. **`note_move` 大小写重命名三重缺陷修复**：`exists()` 预检误拒 → 同文件放行；双锁自死锁 → 同文件仅锁源；`NotePath.parse` 把目标解析回旧拼写导致 `os.replace` 自替换空操作 → 用调用者拼写做 rename 并从磁盘重派生 `destination`。
+6. **`note_read(outline_only=true)`**：~50 Token 返回标题树（含每节字数）与全文 hash，与 `section` 互斥显式拒绝。
+7. **摘录命中词居中**：长 chunk 的 `excerpt` 以首个命中词开窗（>600 字符处命中才移动窗口，浅命中保持头部不变）。
+8. **工程卫生**：新增仓内 `AGENTS.md`（分层铁律、行号锚点表、venv 同步命令、A0 门禁）；删除死代码 `_index_is_stale`；`registry` 内 `note_service` 去遮蔽重命名（`notes` 参数不再需要 `**kw` hack）。
+
+---
+
+## 以下为 v0.2.0 历史核对记录
+
+
 
 > 状态：**草稿，未发布**。本文件由发布准备流程生成，内容全部来自对仓库历史与代码的只读核对。
 >

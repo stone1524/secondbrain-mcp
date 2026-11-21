@@ -17,9 +17,12 @@
 
 ## 功能
 
-- [x] MCP server：14 个窄工具（read / list / search / index / review / create / append / patch / meta / move / archive / restore / archive_list_batches）
+- [x] MCP server：14 个窄工具（read / list / search / index / review / create / append / patch / meta / move / archive / restore / archive_list_batches），全工具 Pydantic `outputSchema` 强契约
+- [x] AI 提效一步到位：`search(include_content=true)` 一步检索+取证；`note_read(section=..., notes=[...], include_links=true, outline_only=true)` 按节切片、批量多篇读取、双链图谱与标题树探针；`note_patch(operations=[...])` 批量原子补丁
+- [x] 写后毫秒级增量：单文件写只做路径级脏标记，下一次 search 在锁下仅重建变更文件（`rebuild_paths`），不再全库扫描
+- [x] 结构化与图谱检索：SQLite `document_meta` 索引支撑 `tags` / `status` / `note_type` / 日期范围 / `links_to`（`[[wikilinks]]` 反向链接）过滤与 `note_list(tag=..., include_tags=true)` 标签聚合，全部 0 磁盘扫描、同代缓存
 - [x] 混合检索：BM25 倒排 + 向量余弦 + RRF 融合，两道防噪门禁
-- [x] 增量索引：`embed_state` 显式跟踪，失败在下一轮自动重试
+- [x] 增量索引：`embed_state` 显式跟踪 + `(size, mtime)` 未变更免读盘快路径，失败在下一轮自动重试
 - [x] 模型指纹：换模型强制重建向量，杜绝向量空间混用
 - [x] 正文编辑：`note_patch` 两阶段确认，先出 diff 再落盘
 - [x] 隐私分区与待确认队列
