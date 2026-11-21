@@ -6,6 +6,18 @@
 
 全部改动均先 RED 后 GREEN（新增 41 条测试），全量 `pytest -q` 398 passed / 2 skipped，`ruff` 零告警：
 
+### 复审结果与修复（2026-11-22，写审分离）
+
+独立聚焦复审（四个高风险面：隐私四层 / 定向重建与回填 / move 修复 / 标记接线）结论：**0 Critical / 2 Major / 5 Minor**。核对通过项含：backfill 对私有路径只写空 meta 绝不读内容；rebuild_paths 双 marker 双序收敛；三条老 move 路径行为不变；批量 patch 锁内复验；行号锚点三方一致。
+
+**已修（`6124ddf`，全量回归 401 passed）**：
+- **Major-1** `graph.py` `resolve_note_links_from_vault` SQLite 快路径漏检 per-path marker（只查时间戳 marker 且硬编码字面量）——note_patch 后立刻 `include_links=true` 会拿到改动前的旧双链数据。补双 marker 常量检查。
+- **Major-2** `load_tags_map` 无 `read_allowed` 过滤（全族唯一缺防御纵深的 loader）。补拒绝。
+- **Minor-2** `_ensure_index` 返回 note 改为按锁内实际执行的臂（acted），pending+meta_missing 并存时不再错报。
+- **Minor-5** 同文件非纯大小写拼写（8.3 短名等）从静默 no-op「成功」改为显式 INVALID_ARGUMENTS 拒绝。
+
+**已评估不改（记录在案）**：Minor-1 rmtree 竞态窗口（丢 marker=丢增量不丢数据，best-effort 语义一致）；Minor-3 `_SUCCESS_INDEX_NOTES` 字符串匹配（与返回值同源常量，构造上不可能漂移，后果仅为多开一个连接）；Minor-4 `_enrich_search_hits` 防御检查（前批已由自检修复落地，与复审建议一致）。
+
 1. **`document_meta` 全链路快路径**：`note_list` 标签聚合、`search(include_content=true)` 的元数据复用、六类结构化/反链过滤全部查 SQLite，0 磁盘扫描；`Searcher._meta_rows` 按 `(schema_version, generation)` 同代缓存，同代重复过滤 0 SQL 全表扫描（测试以 SQLite trace 钉死）。
 2. **`include_content` 长度护栏**：单篇正文截断至 50k 字符并显式标记 `content_truncated`；`content_hash` 始终为全文摘要，写操作零额外往返。
 3. **旧库升级臂**：`_probe_index_health` 检出 active 文档多于 `document_meta` 行时（表存在前的旧库），`Indexer.backfill_document_meta` 仅补元数据——不重分块、不重嵌入——并在 `index_note` 中显式说明。
