@@ -59,6 +59,17 @@ def check_contract() -> dict:
     names = set(registry)
     checks["surface_14_tools"] = len(names) == 14
     checks["no_permanent_delete"] = not {"delete_note", "delete_file"} & names
+    # Every tool must declare its pydantic response contract, and that contract
+    # must be schema-derivable: the SDK's registration derives outputSchema from
+    # it, so a model pydantic cannot serialize breaks the server at startup —
+    # prove it here, at deployment level, before a client ever connects.
+    from ..contracts import Response as ContractResponse
+
+    checks["surface_schema"] = all(
+        issubclass(spec.output_model, ContractResponse)
+        and bool(spec.output_model.model_json_schema())
+        for spec in registry.values()
+    )
 
     created = dispatch(
         "note_create",

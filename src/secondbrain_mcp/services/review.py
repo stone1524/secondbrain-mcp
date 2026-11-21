@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..contracts import ReviewQueueResponse
+
 PERSONA_CANDIDATES = "40_Persona/Model/candidates.md"
 CLEANUP_LATEST = "90_Agent/review/cleanup-candidates-latest.json"
 INBOX_PREFIX = "00_Inbox/"
@@ -45,12 +47,12 @@ class ReviewService:
         now = datetime.now(timezone.utc)
         for item in items:
             item.setdefault("age_days", None)
-        return {
-            "generated_at": now.isoformat(),
-            "total": len(items),
-            "count": min(len(items), max(1, limit)),
-            "items": items[: max(1, limit)],
-        }
+        return ReviewQueueResponse(
+            generated_at=now.isoformat(),
+            total=len(items),
+            count=min(len(items), max(1, limit)),
+            items=items[: max(1, limit)],
+        ).model_dump(exclude_unset=True)
 
     # ---------- sources ----------
 

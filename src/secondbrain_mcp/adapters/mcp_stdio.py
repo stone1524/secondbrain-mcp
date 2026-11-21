@@ -6,15 +6,30 @@ plain exception with ``"Error executing tool X"``, which discards the message an
 the recovery instruction. A caller that is told only "error" cannot re-read the
 note and retry, so the optimistic-concurrency contract silently stops working.
 
-Errors are therefore returned as a successful tool call whose payload carries
-``isError`` semantics in a structured body, and only genuinely unexpected
-exceptions are allowed to escape to the SDK.
+Errors are therefore returned inside a *result* whose body carries the full
+``isError`` envelope (message + recovery), with the protocol-level ``is_error``
+flag set so clients that read the flag — not the body — also see the failure;
+the content still carries everything the model needs to self-correct, and only
+genuinely unexpected exceptions are allowed to escape to the SDK.
+
+Successful results are the gateway's own rendering: one line of compact JSON
+as the text block (the SDK's default ``indent=2`` serialization bills the
+model for every byte of whitespace), plus ``structuredContent`` carrying the
+same payload for clients that parse it natively. The return annotation
+``Annotated[CallToolResult, <response model>]`` publishes each tool's
+outputSchema and lets the handler's CallToolResult pass through the SDK
+unchanged — the wire tests in tests/e2e/test_mcp_wire.py assert the compact
+text, the structuredContent mirror and the outputSchema listing verbatim.
 """
 
 from __future__ import annotations
 
+import inspect
+import json
 import sys
-from typing import Any
+from typing import Annotated, Any
+
+from mcp_types import CallToolResult, TextContent
 
 from ..core.audit import AuditLog
 from ..core.config import ConfigError, Settings, load_settings
@@ -101,6 +116,34 @@ def _error_payload(error: GatewayError) -> dict:
     return {"isError": True, **error.to_payload()}
 
 
+def _wire_json(payload: dict) -> str:
+    """One line, no indent: whitespace on the wire is a token the model pays
+    for on every response."""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _result_for(spec: ToolSpec, payload: dict) -> CallToolResult:
+    """Render one dispatch result onto the wire.
+
+    A body carrying ``isError`` is the error envelope: compact text, the
+    protocol-level flag set, no structuredContent (the shape is cross-tool and
+    deliberately not part of any tool's outputSchema). Anything else parses
+    through the tool's response contract — a ValidationError here is a
+    programming error and escapes loudly — and ships as compact text plus
+    structuredContent carrying the same payload.
+    """
+    if payload.get("isError"):
+        return CallToolResult(
+            is_error=True,
+            content=[TextContent(type="text", text=_wire_json(payload))],
+        )
+    spec.output_model.model_validate(payload)
+    return CallToolResult(
+        content=[TextContent(type="text", text=_wire_json(payload))],
+        structured_content=payload,
+    )
+
+
 def main() -> None:  # pragma: no cover - exercised by e2e tests in a subprocess
     from mcp.server.mcpserver import MCPServer
 
@@ -134,10 +177,10 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
     The SDK infers the JSON schema from the function signature, so a bare
     ``**kwargs`` wrapper would publish a tool with no arguments and every client
     would reject the real ones. The wrapper dispatches through ``**kwargs`` but
-    carries a synthesized ``__signature__`` that the SDK reads.
+    carries a synthesized ``__signature__`` that the SDK reads; the return
+    annotation publishes the tool's response contract (outputSchema) and lets
+    the handler's own CallToolResult pass through the SDK unchanged.
     """
-    import inspect
-
     properties = spec.input_schema.get("properties", {})
     required = set(spec.input_schema.get("required", []))
     parameters = [
@@ -149,8 +192,12 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
         )
         for argument, schema in properties.items()
     ]
+    signature = inspect.Signature(
+        parameters,
+        return_annotation=Annotated[CallToolResult, spec.output_model],
+    )
 
-    def handler(**kwargs: Any) -> dict:
+    def handler(**kwargs: Any) -> CallToolResult:
         try:
             # The SDK passes every declared property, including omitted optional
             # ones as None. Dropping them lets each service's own defaults apply
@@ -162,13 +209,13 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
             # here, on the wire path, exactly as dispatch() does in-process —
             # otherwise the published schema is a lie the server never checks.
             validate_arguments(spec, arguments)
-            return spec.handler(**arguments)
+            return _result_for(spec, spec.handler(**arguments))
         except GatewayError as error:
-            return _error_payload(error)
+            return _result_for(spec, _error_payload(error))
 
     handler.__name__ = name
     handler.__doc__ = spec.description
-    handler.__signature__ = inspect.Signature(parameters)  # type: ignore[attr-defined]
+    handler.__signature__ = signature  # type: ignore[attr-defined]
     server.tool(name=name, description=spec.description)(handler)
     return {"name": name, "description": spec.description, "inputSchema": spec.input_schema}
 

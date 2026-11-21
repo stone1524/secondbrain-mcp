@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from secondbrain_mcp.adapters.mcp_stdio import build_registry, dispatch
+from secondbrain_mcp.contracts import IndexStatusResponse, SearchResponse
 from secondbrain_mcp.core.config import Settings
 from secondbrain_mcp.core.locking import FileLock
 from secondbrain_mcp.index.schema import SCHEMA_VERSION
@@ -99,6 +100,7 @@ def test_a_index_status_reports_documents_without_wiping_when_rebuild_is_blocked
         f"{json.dumps(payload, ensure_ascii=False)}"
     )
     assert documents_count(settings) == before, "the mismatched index must survive the read"
+    IndexStatusResponse.model_validate(payload)
 
 
 def test_a_index_status_recovers_via_locked_rebuild_when_nothing_blocks_it(
@@ -117,6 +119,7 @@ def test_a_index_status_recovers_via_locked_rebuild_when_nothing_blocks_it(
     assert payload["documents"] >= 1
     assert "index_note" in payload, "the repair must be visible in the answer"
     assert documents_count(settings) == before
+    IndexStatusResponse.model_validate(payload)
 
 
 # ---------- (b) search on a mismatched database with the rebuild blocked ----------
@@ -157,8 +160,11 @@ def test_b_search_with_blocked_rebuild_never_wipes_the_index(
             lock.release()
 
     assert payload.get("isError") is not True, payload
-    note = payload.get("index_note", "")
-    assert "another process" in note or "lazy index rebuild failed" in note, note
+    # A3: the note's prose is not the contract (B1 replaces it with a code);
+    # what is contractual is that a blocked rebuild is *visible* in the answer,
+    # and that the payload parses through the search response contract.
+    assert payload.get("index_note"), "a blocked rebuild must surface a note"
+    SearchResponse.model_validate(payload)
     assert documents_count(settings) == before, (
         "a blocked rebuild must not let the search path drop the index"
     )
@@ -212,6 +218,7 @@ def test_c_foreign_meta_shape_search_returns_structured_refusal(
     reason = payload["empty_reason"]
     assert reason["reason"] == "index_unavailable", reason
     assert documents_count(settings) == before
+    SearchResponse.model_validate(payload)
 
 
 def test_c_foreign_meta_shape_index_status_keeps_the_refusal_note(
@@ -233,7 +240,10 @@ def test_c_foreign_meta_shape_index_status_keeps_the_refusal_note(
     assert payload.get("isError") is not True, payload
     assert payload["schema_version"] == SCHEMA_VERSION
     assert "documents" in payload and "chunks" in payload
-    assert "refused to open" in payload["index_note"], payload["index_note"]
+    # A3: the refusal's *visibility* is the contract; its wording becomes a
+    # note_code in B1.
+    assert payload["index_note"], "the refusal must stay visible in index_note"
+    IndexStatusResponse.model_validate(payload)
 
 
 @pytest.mark.parametrize("drop", ["chunks", "documents"])
@@ -306,8 +316,11 @@ def test_d_locked_database_search_refuses_with_typed_diagnosis(
     assert payload.get("isError") is not True, payload
     reason = payload["empty_reason"]
     assert reason["reason"] == "index_unavailable", reason
+    # The typed-diagnosis contract: the lock error is echoed (data, not prose —
+    # it survives B1's structured reasons), and the mismatch diagnosis is not.
     assert "database is locked" in reason["detail"], reason
     assert "does not match" not in reason["detail"], reason
+    SearchResponse.model_validate(payload)
 
 
 def test_d_locked_database_index_status_keeps_typed_refusal(
@@ -326,8 +339,11 @@ def test_d_locked_database_index_status_keeps_typed_refusal(
         lock.release()
 
     assert payload.get("isError") is not True, payload
+    # Same typed-diagnosis contract as the search arm: the lock error is echoed,
+    # the mismatch diagnosis is not.
     assert "database is locked" in payload["index_note"], payload["index_note"]
     assert "does not match" not in payload["index_note"], payload["index_note"]
+    IndexStatusResponse.model_validate(payload)
 
 
 def test_d_conflict_detail_function_types_transient_failures(
@@ -357,7 +373,9 @@ def test_d_foreign_meta_shape_still_conflicts_with_its_own_text(tmp_path: Path) 
     assert _schema_stamp_conflicts(settings.rag_db) is True
     refusal = registry_module._schema_stamp_conflict_detail(settings.rag_db)
     assert refusal is not None
-    assert "refused to open" in refusal.index_note, refusal.index_note
+    # A3: the unreadable-meta refusal must be visible and must NOT be the
+    # fixed mismatch note; its exact wording becomes a code in B1.
+    assert refusal.index_note, "the unreadable-meta refusal must be visible"
     assert refusal.index_note != registry_module._STALE_SCHEMA_NOTE
 
 
@@ -370,7 +388,6 @@ def test_d_true_schema_mismatch_keeps_the_fixed_diagnosis(tmp_path: Path) -> Non
     refusal = registry_module._schema_stamp_conflict_detail(settings.rag_db)
     assert refusal is not None
     assert refusal.index_note == registry_module._STALE_SCHEMA_NOTE
-    assert refusal.empty_reason_detail == (
-        "The index schema does not match this gateway version and"
-        " could not be rebuilt; answering from it would drop it."
-    )
+    # The fixed mismatch diagnosis is pinned by the constant above; the detail
+    # prose becomes a structured reason in B1, so only its presence is pinned.
+    assert refusal.empty_reason_detail

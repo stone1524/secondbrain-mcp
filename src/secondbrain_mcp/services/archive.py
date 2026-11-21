@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from ..contracts import ArchiveResponse, RestoreResponse
 from ..core.atomic import write_atomic
 from ..core.audit import AuditLog, audited
 from ..core.errors import (
@@ -143,13 +144,13 @@ class ArchiveService:
         outcome["dry_run"] = dry_run
 
         if dry_run or not planned:
-            return {
-                "dry_run": dry_run,
-                "archived": 0,
-                "planned": len(planned),
-                "manifest": None,
-                "results": results,
-            }
+            return ArchiveResponse(
+                dry_run=dry_run,
+                archived=0,
+                planned=len(planned),
+                manifest=None,
+                results=results,
+            ).model_dump(exclude_unset=True)
 
         batch_id = f"batch-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:4]}"
         manifest_path = self.manifest_root / f"{batch_id}.json"
@@ -243,13 +244,13 @@ class ArchiveService:
         )
         outcome["batch_id"] = batch_id
         outcome["archived"] = len(moved)
-        return {
-            "dry_run": False,
-            "archived": len(moved),
-            "manifest": batch_id,
-            "rollback": f"restore(batch_id='{batch_id}')",
-            "results": results,
-        }
+        return ArchiveResponse(
+            dry_run=False,
+            archived=len(moved),
+            manifest=batch_id,
+            rollback=f"restore(batch_id='{batch_id}')",
+            results=results,
+        ).model_dump(exclude_unset=True)
 
     # ---------- restore ----------
 
@@ -428,12 +429,12 @@ class ArchiveService:
         outcome["batch_id"] = manifest.get("batch_id")
         outcome["restored"] = len(restored)
         outcome["dry_run"] = dry_run
-        return {
-            "batch_id": manifest.get("batch_id"),
-            "dry_run": dry_run,
-            "restored": len(restored),
-            "results": results,
-        }
+        return RestoreResponse(
+            batch_id=manifest.get("batch_id"),
+            dry_run=dry_run,
+            restored=len(restored),
+            results=results,
+        ).model_dump(exclude_unset=True)
 
     # ---------- manifest listing ----------
 

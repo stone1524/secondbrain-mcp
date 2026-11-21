@@ -18,6 +18,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..contracts import (
+    ArchiveListBatchesResponse,
+    ArchiveResponse,
+    EmptyReason,
+    IndexRebuildResponse,
+    IndexStatusResponse,
+    NoteAppendResponse,
+    NoteCreateResponse,
+    NoteListResponse,
+    NoteMetaResponse,
+    NoteMoveResponse,
+    NotePatchResponse,
+    NoteReadResponse,
+    RestoreResponse,
+    ReviewQueueResponse,
+    SearchResponse,
+    VaultScope,
+)
 from ..core.config import INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT
 from ..core.errors import GatewayError, InvalidArguments
 from ..core.locking import FileLock, LockConflictError
@@ -41,6 +59,11 @@ class ToolSpec:
     description: str
     input_schema: dict
     handler: Callable[..., Any]
+    # The pydantic model every successful result of this tool parses through
+    # (contracts/responses.py). The adapter publishes it as outputSchema and
+    # validates the wire payload against it; tests parse dispatch results
+    # through it instead of locking prose.
+    output_model: type
 
 
 def _index_is_stale(db_path, vault_root) -> bool:
@@ -314,8 +337,10 @@ def _unreconciled_status(db_path, index_note: str = _STALE_SCHEMA_NOTE) -> dict:
     than filled with zeros that would read as healthy; ``index_note`` carries
     the typed refusal (the caller passes _schema_stamp_conflict_detail's
     diagnosis, so a transient lock is not reported as a schema mismatch).
+    Returns the response *fields*; index_status_tool renders the payload
+    through IndexStatusResponse after appending the rebuild note.
     """
-    payload: dict = {
+    fields: dict = {
         "schema_version": SCHEMA_VERSION,
         "db_path": str(db_path),
         "index_note": index_note,
@@ -323,22 +348,22 @@ def _unreconciled_status(db_path, index_note: str = _STALE_SCHEMA_NOTE) -> dict:
     try:
         connection = connect(db_path)
     except Exception:  # noqa: BLE001 - unreadable: report the refusal and nothing else
-        return payload
+        return fields
     try:
-        payload["documents"] = connection.execute(
+        fields["documents"] = connection.execute(
             "SELECT COUNT(*) AS n FROM documents WHERE active = 1"
         ).fetchone()["n"]
     except Exception:  # noqa: BLE001 - a foreign schema may not have this shape
-        payload["documents"] = None
+        fields["documents"] = None
     try:
-        payload["chunks"] = connection.execute(
+        fields["chunks"] = connection.execute(
             "SELECT COUNT(*) AS n FROM chunks WHERE active = 1"
         ).fetchone()["n"]
     except Exception:  # noqa: BLE001 - a foreign schema may not have this shape
-        payload["chunks"] = None
+        fields["chunks"] = None
     finally:
         connection.close()
-    return payload
+    return fields
 
 
 def build_tools(
@@ -358,7 +383,7 @@ def build_tools(
     is_demo_vault: bool = False,
     degraded_reason: str | None = None,
 ) -> dict[str, ToolSpec]:
-    def _label_vault(payload: dict) -> dict:
+    def _vault_fields() -> dict:
         """Stamp which vault produced an answer.
 
         SB_VAULT_ROOT silently falls back to the bundled synthetic demo vault,
@@ -367,10 +392,15 @@ def build_tools(
         so. The vault root and the demo marker make the fallback visible in
         the answers themselves, not only in a log the client never reads.
         """
+        fields: dict = {"is_demo_vault": is_demo_vault}
         if vault_root is not None:
-            payload["vault_root"] = str(vault_root)
-        payload["is_demo_vault"] = is_demo_vault
-        return payload
+            fields["vault_root"] = str(vault_root)
+        return fields
+
+    def _stamped(model, data: dict) -> dict:
+        """Validate a service payload against the tool's response contract,
+        stamp the vault label, and render the final dict."""
+        return model(**data, **_vault_fields()).model_dump(exclude_unset=True)
 
     def search(
         query: str,
@@ -405,36 +435,34 @@ def build_tools(
             # answer beats a silently wiped index. The diagnosis is typed: a
             # transient inspection failure refuses like a mismatch but is not
             # diagnosed as one.
-            payload = {
+            fields: dict = {
                 "query": query,
                 "mode": mode,
-                "scope": {
-                    "prefixes": list(prefixes),
-                    "include_archive": include_archive,
-                },
+                "scope": VaultScope(
+                    prefixes=list(prefixes), include_archive=include_archive
+                ),
                 "hits": [],
                 "requires_note_read_for_full_evidence": True,
-                "empty_reason": {
-                    "reason": "index_unavailable",
-                    "detail": refusal.empty_reason_detail,
-                    "scope": {
-                        "prefixes": list(prefixes),
-                        "include_archive": include_archive,
-                    },
-                    "suggestions": [
+                "empty_reason": EmptyReason(
+                    reason="index_unavailable",
+                    detail=refusal.empty_reason_detail,
+                    scope=VaultScope(
+                        prefixes=list(prefixes), include_archive=include_archive
+                    ),
+                    suggestions=[
                         (
                             "Retry shortly: the rebuild holding the lock may"
                             " finish and reconcile the schema"
                         ),
                         "Call index_rebuild once the lock is free",
                     ],
-                },
+                ),
+                "index_note": note or refusal.index_note,
+                **_vault_fields(),
             }
-            _label_vault(payload)
             if degraded_reason:
-                payload["degraded_reason"] = degraded_reason
-            payload["index_note"] = note or refusal.index_note
-            return payload
+                fields["degraded_reason"] = degraded_reason
+            return SearchResponse(**fields).model_dump(exclude_unset=True)
         hits, diagnostics = searcher.search(
             Query(
                 text=query,
@@ -444,31 +472,30 @@ def build_tools(
                 mode=mode,
             )
         )
-        payload = {
+        fields = {
             "query": query,
             "mode": mode,
-            "scope": {
-                "prefixes": list(prefixes),
-                "include_archive": include_archive,
-            },
+            "scope": VaultScope(
+                prefixes=list(prefixes), include_archive=include_archive
+            ),
             "hits": [hit.as_dict() for hit in hits],
             "diagnostics": diagnostics.as_dict(),
             "requires_note_read_for_full_evidence": True,
+            **_vault_fields(),
         }
-        _label_vault(payload)
         if degraded_reason and not diagnostics.semantic_enabled:
             # Why hybrid quietly became lexical: the embedder failed to load
             # at startup. Without this field the payload promises mode=hybrid
             # while diagnostics.semantic_enabled says false, and nothing
             # explains the gap.
-            payload["degraded_reason"] = degraded_reason
+            fields["degraded_reason"] = degraded_reason
         if note:
-            payload["index_note"] = note
+            fields["index_note"] = note
         if not hits:
-            payload["empty_reason"] = _empty_reason(
+            fields["empty_reason"] = _empty_reason(
                 diagnostics, prefixes, include_archive
             )
-        return payload
+        return SearchResponse(**fields).model_dump(exclude_unset=True)
 
     index_rebuild = index_rebuild_tool(
         indexer, lock_dir, stale_after_seconds=index_rebuild_lock_stale_seconds
@@ -487,20 +514,20 @@ def build_tools(
             )
         refusal = _schema_stamp_conflict_detail(indexer.db_path)
         if refusal is not None:
-            payload = _unreconciled_status(indexer.db_path, index_note=refusal.index_note)
+            fields = _unreconciled_status(indexer.db_path, index_note=refusal.index_note)
         else:
-            payload = dict(index_status(indexer.db_path))
+            fields = dict(index_status(indexer.db_path))
         if note:
             # The refusal arm already carries _STALE_SCHEMA_NOTE as its
             # index_note — the reason the counts may be null. The rebuild note
             # (lock held elsewhere / rebuild failed) explains why no automatic
             # recovery happened; append it, never overwrite the refusal.
-            refusal = payload.get("index_note")
-            payload["index_note"] = f"{refusal}; {note}" if refusal else note
-        _label_vault(payload)
+            prior = fields.get("index_note")
+            fields["index_note"] = f"{prior}; {note}" if prior else note
+        fields.update(_vault_fields())
         if degraded_reason:
-            payload["degraded_reason"] = degraded_reason
-        return payload
+            fields["degraded_reason"] = degraded_reason
+        return IndexStatusResponse(**fields).model_dump(exclude_unset=True)
 
     def tracking(write: bool):
         """Call a mutation and mark the index dirty, so the next search rebuilds.
@@ -540,9 +567,11 @@ def build_tools(
                 },
                 "required": ["note"],
             },
-            lambda note, offset=0, max_length=50000: _label_vault(
-                notes.read(note, offset=offset, max_length=max_length)
+            lambda note, offset=0, max_length=50000: _stamped(
+                NoteReadResponse,
+                notes.read(note, offset=offset, max_length=max_length),
             ),
+            NoteReadResponse,
         ),
         ToolSpec(
             "note_list",
@@ -560,6 +589,7 @@ def build_tools(
             lambda folder=None, pattern=None, limit=100, offset=0: notes.list(
                 folder=folder, pattern=pattern, limit=limit, offset=offset
             ),
+            NoteListResponse,
         ),
         ToolSpec(
             "search",
@@ -587,6 +617,7 @@ def build_tools(
                 "required": ["query"],
             },
             search,
+            SearchResponse,
         ),
         ToolSpec(
             "index_status",
@@ -597,6 +628,7 @@ def build_tools(
             "index_rebuild if you need a pure read-only probe.",
             {"type": "object", "properties": {}},
             index_status_tool,
+            IndexStatusResponse,
         ),
         ToolSpec(
             "index_rebuild",
@@ -607,6 +639,7 @@ def build_tools(
                 "properties": {"force": {"type": "boolean"}},
             },
             index_rebuild,
+            IndexRebuildResponse,
         ),
         ToolSpec(
             "review_queue",
@@ -622,6 +655,7 @@ def build_tools(
             lambda older_than_days=0, limit=50: review.queue(
                 older_than_days=older_than_days, limit=limit
             ),
+            ReviewQueueResponse,
         ),
         ToolSpec(
             "note_create",
@@ -649,6 +683,7 @@ def build_tools(
                     expected_hash=expected_hash,
                 )
             ),
+            NoteCreateResponse,
         ),
         ToolSpec(
             "note_append",
@@ -668,6 +703,7 @@ def build_tools(
                     note, content, expected_hash=expected_hash
                 )
             ),
+            NoteAppendResponse,
         ),
         ToolSpec(
             "note_patch",
@@ -700,6 +736,7 @@ def build_tools(
                     preview=preview,
                 )
             ),
+            NotePatchResponse,
         ),
         ToolSpec(
             "note_meta",
@@ -718,6 +755,7 @@ def build_tools(
                     note, fields, expected_hash=expected_hash
                 )
             ),
+            NoteMetaResponse,
         ),
         ToolSpec(
             "note_move",
@@ -737,6 +775,7 @@ def build_tools(
                     note, destination, expected_hash=expected_hash
                 )
             ),
+            NoteMoveResponse,
         ),
         ToolSpec(
             "archive",
@@ -764,6 +803,7 @@ def build_tools(
                 "required": ["notes"],
             },
             mutating(lambda notes, dry_run=True: archive.archive(notes, dry_run=dry_run)),
+            ArchiveResponse,
         ),
         ToolSpec(
             "restore",
@@ -784,6 +824,7 @@ def build_tools(
                     batch_id, dry_run=dry_run, only=only
                 )
             ),
+            RestoreResponse,
         ),
         ToolSpec(
             "archive_list_batches",
@@ -797,7 +838,10 @@ def build_tools(
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 },
             },
-            lambda limit=30: _label_vault({"batches": archive.list_batches(limit=limit)}),
+            lambda limit=30: _stamped(
+                ArchiveListBatchesResponse, {"batches": archive.list_batches(limit=limit)}
+            ),
+            ArchiveListBatchesResponse,
         ),
     ]
     return {spec.name: spec for spec in specs}
@@ -820,7 +864,7 @@ def index_rebuild_tool(
         if lock_dir is None:
             report = indexer.rebuild(force=force)
             _mark_index_clean(indexer.db_path)
-            return report.as_dict()
+            return _index_report(report)
         try:
             with FileLock(
                 lock_dir,
@@ -836,9 +880,16 @@ def index_rebuild_tool(
                 "index rebuild is running in another process",
                 "Retry in a few seconds",
             ) from error
-        return report.as_dict()
+        return _index_report(report)
 
     return index_rebuild
+
+
+def _index_report(report) -> dict:
+    """Render an IndexReport through the response contract; ``extra="allow"``
+    carries the report's varying ``details`` counters (visited, read_errors,
+    embed_state, ...) without the contract needing to enumerate them."""
+    return IndexRebuildResponse(**report.as_dict()).model_dump(exclude_unset=True)
 
 
 def validate_arguments(spec: ToolSpec, arguments: dict) -> None:
@@ -911,7 +962,7 @@ def _check_value(tool: str, path: str, value: object, schema: dict, problems: li
             problems.append(f"{tool}.{path} must be <= {maximum}")
 
 
-def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool) -> dict:
+def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool) -> EmptyReason:
     if not diagnostics.semantic_enabled:
         plain = (
             "No keyword matches. Semantic ranking is disabled, so only literal token "
@@ -924,19 +975,16 @@ def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool)
             " Archived history (98_Archive) was outside the scope of this query; "
             "pass include_archive=true to search it."
         )
-    return {
-        "reason": "no_match_in_scope",
-        "detail": plain,
-        "scope": {
-            "prefixes": list(prefixes),
-            "include_archive": include_archive,
-        },
-        "suggestions": [
+    return EmptyReason(
+        reason="no_match_in_scope",
+        detail=plain,
+        scope=VaultScope(prefixes=list(prefixes), include_archive=include_archive),
+        suggestions=[
             "Broaden the query wording",
             "Pass include_archive=true to search archived history",
             "Check index_status() if the note was created very recently",
         ],
-    }
+    )
 
 
 __all__ = ["GatewayError", "ToolSpec", "build_tools", "validate_arguments"]

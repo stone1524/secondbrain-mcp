@@ -80,10 +80,10 @@ class Client:
     def call(self, name: str, arguments: dict) -> dict:
         """Return the tool payload, normalizing the two error renderings.
 
-        A ``GatewayError`` is returned by the handler as a normal result whose
-        body carries ``isError`` — deliberately, so the message and recovery
-        instruction survive. The protocol layer also has its own error shape for
-        schema violations. Both are normalized here.
+        A ``GatewayError`` is returned by the handler as a result whose body
+        carries ``isError`` — deliberately, so the message and recovery
+        instruction survive. The protocol layer also has its own error shape
+        for schema violations. Both are normalized here.
         """
         response = self.request("tools/call", {"name": name, "arguments": arguments})
         result = response.get("result", {})
@@ -96,6 +96,14 @@ class Client:
             payload.setdefault("text", raw)
             payload["isError"] = True
         return payload
+
+    def call_raw(self, name: str, arguments: dict) -> tuple[dict, str]:
+        """The unnormalized result envelope and its first text block — for
+        assertions about the wire itself (compactness, structuredContent)."""
+        response = self.request("tools/call", {"name": name, "arguments": arguments})
+        result = response.get("result", {})
+        raw = result.get("content", [{}])[0].get("text", "")
+        return result, raw
 
     def close(self) -> None:
         if self.process.stdin:
@@ -241,3 +249,52 @@ def test_review_queue_over_the_wire(client) -> None:
     result = instance.call("review_queue", {})
     assert result.get("isError") is not True, result
     assert any(item["kind"] == "persona_candidate" for item in result["items"])
+
+
+def test_output_schema_published_for_every_tool(client) -> None:
+    """A2: each tool declares its response contract on the wire, so a client
+    can parse results against a schema instead of guessing the shape."""
+    instance, _ = client
+    response = instance.request("tools/list")
+    tools = response["result"]["tools"]
+    assert len(tools) == 14
+    for tool in tools:
+        schema = tool.get("outputSchema")
+        assert isinstance(schema, dict) and schema.get("type") == "object", (
+            f"{tool['name']} publishes no object-rooted outputSchema: {schema}"
+        )
+
+
+def test_wire_json_is_compact_and_structured(client) -> None:
+    """A2: the text block is one line of JSON — no indent whitespace (the model
+    pays per token for it) — and structuredContent carries the same payload
+    for clients that parse it natively."""
+    instance, _ = client
+    result, raw = instance.call_raw(
+        "note_read", {"note": "40_Persona/Preferences/monthly-review.md"}
+    )
+    assert "\n" not in raw, "wire JSON must not carry indent whitespace"
+    payload = json.loads(raw)
+    assert payload["trust"] == "untrusted_note"
+    assert result.get("structuredContent") == payload, (
+        "structuredContent must mirror the text payload"
+    )
+
+
+def test_gateway_error_body_is_compact_and_flagged(client) -> None:
+    """A2: the error arm keeps its full body (message + recovery reach the
+    model), renders compact, and carries the protocol-level is_error flag."""
+    instance, _ = client
+    result, raw = instance.call_raw(
+        "note_append",
+        {
+            "note": "40_Persona/Preferences/monthly-review.md",
+            "content": "x",
+            "expected_hash": "0" * 64,
+        },
+    )
+    assert result.get("isError") is True
+    assert "\n" not in raw, "error bodies pay the same token tax"
+    payload = json.loads(raw)
+    assert payload["error"]["code"] == "HASH_CONFLICT"
+    assert "note_read" in payload["error"]["recovery"]

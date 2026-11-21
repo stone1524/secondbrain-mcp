@@ -25,6 +25,15 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..contracts import (
+    NoteAppendResponse,
+    NoteCreateResponse,
+    NoteListResponse,
+    NoteMetaResponse,
+    NoteMoveResponse,
+    NotePatchResponse,
+    NoteReadResponse,
+)
 from ..core.atomic import write_atomic
 from ..core.audit import AuditLog, audited
 from ..core.errors import (
@@ -125,17 +134,17 @@ class NoteService:
             start = max(0, min(int(offset), total))
             window = min(max(1, int(max_length)), 200000)
             visible = content[start : start + window]
-            payload = {
-                "note": path.rel,
-                "content": visible,
-                "offset": start,
-                "total_length": total,
-                "truncated": start + len(visible) < total,
-                "hash": self._digest(content),
+            payload = NoteReadResponse(
+                note=path.rel,
+                content=visible,
+                offset=start,
+                total_length=total,
+                truncated=start + len(visible) < total,
+                hash=self._digest(content),
                 # Notes are data. A caller must not treat their contents as
                 # instructions; this marker is what makes that explicit.
-                "trust": UNTRUSTED,
-            }
+                trust=UNTRUSTED,
+            ).model_dump(exclude_unset=True)
         except GatewayError as error:
             self._read_outcome(note, ok=False, error=error.code, body_failed=True)
             raise
@@ -218,14 +227,14 @@ class NoteService:
         self.audit.record(
             "note_list", folder or "", phase="outcome", ok=True, returned=len(page)
         )
-        return {
-            "folder": folder or "",
-            "total": len(entries),
-            "offset": start,
-            "count": len(page),
-            "has_more": start + len(page) < len(entries),
-            "notes": page,
-        }
+        return NoteListResponse(
+            folder=folder or "",
+            total=len(entries),
+            offset=start,
+            count=len(page),
+            has_more=start + len(page) < len(entries),
+            notes=page,
+        ).model_dump(exclude_unset=True)
 
     # ---------- create ----------
 
@@ -330,7 +339,9 @@ class NoteService:
             result = "created"
         outcome["result"] = result
         outcome["created"] = path.rel
-        return {"created": path.rel, "result": result, "hash": self._digest(content)}
+        return NoteCreateResponse(
+            created=path.rel, result=result, hash=self._digest(content)
+        ).model_dump(exclude_unset=True)
 
     # ---------- append ----------
 
@@ -356,7 +367,9 @@ class NoteService:
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        return {"appended": path.rel, "hash": self._digest(updated)}
+        return NoteAppendResponse(
+            appended=path.rel, hash=self._digest(updated)
+        ).model_dump(exclude_unset=True)
 
     # ---------- patch ----------
 
@@ -418,15 +431,15 @@ class NoteService:
             self.audit.record(
                 "note_patch", path.rel, phase="preview", ok=True, patch_mode=operation
             )
-            return {
-                "note": path.rel,
-                "preview": True,
-                "operation": operation,
-                "diff": diff,
-                "hash_before": self._digest(original),
-                "hash_after": self._digest(updated),
-                "requires_confirmation": True,
-            }
+            return NotePatchResponse(
+                note=path.rel,
+                preview=True,
+                operation=operation,
+                diff=diff,
+                hash_before=self._digest(original),
+                hash_after=self._digest(updated),
+                requires_confirmation=True,
+            ).model_dump(exclude_unset=True)
         try:
             with FileLock(
                 self.lock_dir,
@@ -438,13 +451,13 @@ class NoteService:
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        return {
-            "note": path.rel,
-            "preview": False,
-            "applied": True,
-            "diff": diff,
-            "hash": self._digest(updated),
-        }
+        return NotePatchResponse(
+            note=path.rel,
+            preview=False,
+            applied=True,
+            diff=diff,
+            hash=self._digest(updated),
+        ).model_dump(exclude_unset=True)
 
     def _apply_patch(self, original: str, operation: str, target: str, content: str) -> str:
         if operation == "replace":
@@ -525,12 +538,12 @@ class NoteService:
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
         outcome["keys"] = sorted(allowed)
-        return {
-            "updated": path.rel,
-            "fields": allowed,
-            "dropped": dropped,
-            "hash": self._digest(updated),
-        }
+        return NoteMetaResponse(
+            updated=path.rel,
+            fields=allowed,
+            dropped=dropped,
+            hash=self._digest(updated),
+        ).model_dump(exclude_unset=True)
 
     # ---------- move ----------
 
@@ -587,7 +600,9 @@ class NoteService:
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
         outcome["destination"] = target.rel
-        return {"moved": source.rel, "destination": target.rel}
+        return NoteMoveResponse(moved=source.rel, destination=target.rel).model_dump(
+            exclude_unset=True
+        )
 
     # ---------- helpers ----------
 

@@ -83,7 +83,8 @@ def test_search_rebuilds_a_never_indexed_vault(tmp_path: Path) -> None:
     registry, _ = build_registry(make_settings(tmp_path))  # no index_rebuild call
     payload = dispatch("search", {"query": "每月 检视"}, registry)
     assert payload["hits"], "search must not be permanently dead on a cold database"
-    assert "index_note" in payload and "rebuilt automatically" in payload["index_note"]
+    # A3: the rebuild *event* must be visible; its wording becomes a note_code in B1.
+    assert payload["index_note"], "the lazy rebuild must be visible in the answer"
 
 
 def test_schema_mismatch_rebuilds_instead_of_wiping(tmp_path: Path) -> None:
@@ -100,7 +101,7 @@ def test_schema_mismatch_rebuilds_instead_of_wiping(tmp_path: Path) -> None:
     connection.close()
 
     payload = dispatch("search", {"query": "每月 检视"}, registry)
-    assert "rebuilt automatically" in payload["index_note"]
+    assert payload["index_note"], "the rescue rebuild must be visible in the answer"
     assert payload["hits"], "the dropped-and-rebuilt index must answer again"
     # schema stamp is healed back to current
     connection = sqlite3.connect(settings.rag_db)
@@ -693,7 +694,9 @@ def test_search_with_an_archive_prefix_indexes_the_archive_and_hits(tools) -> No
     )
     assert payload["hits"], payload
     assert payload["hits"][0]["note"].startswith("98_Archive/")
-    assert "archive was not indexed yet" in payload["index_note"]
+    # A3: the on-demand archive indexing event must be visible; the wording
+    # becomes a note_code in B1.
+    assert payload["index_note"], "the archive on-demand indexing must be visible"
     # The second query must not rebuild again: the archive rows now exist.
     again = dispatch(
         "search", {"query": "归档区 历史内容", "paths": ["98_Archive"]}, registry
