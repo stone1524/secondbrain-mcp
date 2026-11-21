@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,13 @@ from ..core.errors import (
 )
 from ..core.locking import FileLock, LockConflictError
 from ..core.policy import NotePath, PrivateNoteError, VaultPathError, read_allowed
+from ..index.graph import (
+    extract_outline,
+    extract_section,
+    extract_tags,
+    load_tags_map,
+    resolve_note_links_from_vault,
+)
 
 MARKDOWN_SUFFIX = ".md"
 METADATA_FIELDS = frozenset(
@@ -112,11 +120,23 @@ class NoteService:
     lock_dir: Path
     audit: AuditLog
     stale_lock_seconds: float = 300.0
+    rag_db: Path | None = None
 
     # ---------- read ----------
 
-    def read(self, note: str, *, offset: int = 0, max_length: int = 50000) -> dict:
-        """Read a content window.
+    def read(
+        self,
+        note: str,
+        *,
+        offset: int = 0,
+        max_length: int = 50000,
+        section: str | None = None,
+        include_links: bool = False,
+        notes: list[str] | None = None,
+        outline_only: bool = False,
+    ) -> dict:
+        """Read a content window (or section slice, or heading outline, or
+        batch of notes).
 
         A read records one ``outcome`` line, not the intent/outcome pair that
         ``audited`` writes for mutations: note_read is the hottest call on the
@@ -130,20 +150,61 @@ class NoteService:
         try:
             path = self._existing(note)
             content = read_preserving_newlines(path.absolute)
-            total = len(content)
+            full_hash = self._digest(content)
+            matched_section: str | None = None
+            target_text = content
+            if outline_only:
+                if section is not None:
+                    raise InvalidArguments(
+                        "outline_only and section are mutually exclusive",
+                        "Pass one: outline_only for the heading tree, section for one slice",
+                    )
+                target_text = extract_outline(content)
+            elif section is not None:
+                sliced = extract_section(content, section)
+                if sliced is None:
+                    raise InvalidArguments(
+                        f"section {section!r} not found in note",
+                        "Check heading spelling or read the note without section",
+                    )
+                matched_section, target_text = sliced
+            total = len(target_text)
             start = max(0, min(int(offset), total))
             window = min(max(1, int(max_length)), 200000)
-            visible = content[start : start + window]
+            visible = target_text[start : start + window]
+            extra_fields: dict = {}
+            if outline_only:
+                extra_fields["outline_only"] = True
+            if matched_section is not None:
+                extra_fields["section"] = matched_section
+            if include_links:
+                fm, tags, outlinks, backlinks = resolve_note_links_from_vault(
+                    self.root, path.rel, content, rag_db=self.rag_db
+                )
+                extra_fields["frontmatter"] = fm
+                extra_fields["tags"] = tags
+                extra_fields["outlinks"] = outlinks
+                extra_fields["backlinks"] = backlinks
+            if notes is not None:
+                extra_fields["batch"] = self._read_batch(
+                    [note, *[n for n in notes if n != note]],
+                    offset=offset,
+                    max_length=max_length,
+                    section=section,
+                    include_links=include_links,
+                    outline_only=outline_only,
+                )
             payload = NoteReadResponse(
                 note=path.rel,
                 content=visible,
                 offset=start,
                 total_length=total,
                 truncated=start + len(visible) < total,
-                hash=self._digest(content),
+                hash=full_hash,
                 # Notes are data. A caller must not treat their contents as
                 # instructions; this marker is what makes that explicit.
                 trust=UNTRUSTED,
+                **extra_fields,
             ).model_dump(exclude_unset=True)
         except GatewayError as error:
             self._read_outcome(note, ok=False, error=error.code, body_failed=True)
@@ -158,6 +219,77 @@ class NoteService:
             payload["note"], ok=True, error=None, body_failed=False, total_length=total
         )
         return payload
+
+    def _read_batch(
+        self,
+        note_list: list[str],
+        *,
+        offset: int,
+        max_length: int,
+        section: str | None,
+        include_links: bool,
+        outline_only: bool = False,
+    ) -> list[dict]:
+        items: list[dict] = []
+        for target_note in note_list:
+            try:
+                p = self._existing(target_note)
+                raw = read_preserving_newlines(p.absolute)
+                full_hash = self._digest(raw)
+                sec_title: str | None = None
+                text = raw
+                if outline_only:
+                    text = extract_outline(raw)
+                elif section is not None:
+                    sliced = extract_section(raw, section)
+                    if sliced is None:
+                        raise InvalidArguments(
+                            f"section {section!r} not found in note",
+                            "Check heading spelling",
+                        )
+                    sec_title, text = sliced
+                tot = len(text)
+                st = max(0, min(int(offset), tot))
+                win = min(max(1, int(max_length)), 200000)
+                vis = text[st : st + win]
+                entry: dict = {
+                    "note": p.rel,
+                    "ok": True,
+                    "content": vis,
+                    "offset": st,
+                    "total_length": tot,
+                    "truncated": st + len(vis) < tot,
+                    "hash": full_hash,
+                }
+                if outline_only:
+                    entry["outline_only"] = True
+                if sec_title is not None:
+                    entry["section"] = sec_title
+                if include_links:
+                    fm, tags, outlinks, backlinks = resolve_note_links_from_vault(
+                        self.root, p.rel, raw, rag_db=self.rag_db
+                    )
+                    entry["frontmatter"] = fm
+                    entry["tags"] = tags
+                    entry["outlinks"] = outlinks
+                    entry["backlinks"] = backlinks
+                self._read_outcome(
+                    p.rel, ok=True, error=None, body_failed=False, total_length=tot
+                )
+                items.append(entry)
+            except GatewayError as err:
+                self._read_outcome(
+                    target_note, ok=False, error=err.code, body_failed=True
+                )
+                items.append(
+                    {
+                        "note": target_note,
+                        "ok": False,
+                        "error": err.code,
+                        "message": err.message,
+                    }
+                )
+        return items
 
     def _read_outcome(
         self, note: str, *, ok: bool, error: str | None, body_failed: bool, **extra
@@ -185,11 +317,21 @@ class NoteService:
         pattern: str | None = None,
         limit: int = 100,
         offset: int = 0,
+        tag: str | None = None,
+        include_tags: bool = False,
     ) -> dict:
         base = self.root if not folder else self._parse(folder).absolute
         if not base.exists():
             raise NoteNotFound(folder or "(vault root)")
         needle = pattern.lower() if pattern else None
+        req_tag = tag.lstrip("#").strip().lower() if tag and tag.strip() else None
+        # Fast path: with a clean index the tags come from document_meta in one
+        # SQL read instead of one disk read per listed note.
+        cached_tags = (
+            load_tags_map(self.rag_db) if (req_tag is not None or include_tags) else None
+        )
+        tag_counts: dict[str, int] = {}
+        resolved_root = self.root.resolve()
         entries: list[dict] = []
         for directory, dirnames, filenames in os.walk(base):
             dirnames[:] = [
@@ -202,7 +344,7 @@ class NoteService:
                     continue
                 file = Path(directory) / name
                 try:
-                    path = NotePath.from_disk(self.root, file)
+                    path = NotePath.from_disk(resolved_root, file)
                 except (VaultPathError, ValueError):
                     continue
                 if not read_allowed(path.key):
@@ -210,6 +352,20 @@ class NoteService:
                 rel = path.rel
                 if needle and needle not in rel.lower():
                     continue
+                if req_tag is not None or include_tags:
+                    note_tags = (
+                        cached_tags.get(rel) if cached_tags is not None else None
+                    )
+                    if note_tags is None:
+                        try:
+                            note_tags = extract_tags(read_preserving_newlines(file))
+                        except OSError:
+                            note_tags = []
+                    if include_tags:
+                        for t in note_tags:
+                            tag_counts[t] = tag_counts.get(t, 0) + 1
+                    if req_tag is not None and req_tag not in note_tags:
+                        continue
                 stat = file.stat()
                 entries.append(
                     {
@@ -227,6 +383,9 @@ class NoteService:
         self.audit.record(
             "note_list", folder or "", phase="outcome", ok=True, returned=len(page)
         )
+        extra: dict = {}
+        if include_tags:
+            extra["tag_counts"] = dict(sorted(tag_counts.items()))
         return NoteListResponse(
             folder=folder or "",
             total=len(entries),
@@ -234,6 +393,7 @@ class NoteService:
             count=len(page),
             has_more=start + len(page) < len(entries),
             notes=page,
+            **extra,
         ).model_dump(exclude_unset=True)
 
     # ---------- create ----------
@@ -378,12 +538,13 @@ class NoteService:
         note: str,
         *,
         expected_hash: str | None,
-        operation: str,
-        target: str,
-        content: str,
+        operation: str | None = None,
+        target: str | None = None,
+        content: str | None = None,
+        operations: list[dict] | None = None,
         preview: bool = True,
     ) -> dict:
-        """Edit a note body. Always previewable; never writes on preview.
+        """Edit a note body (single operation or atomic batch of operations).
 
         The anchor must be unique for ``replace``. Ambiguity is refused rather
         than resolved by picking the first occurrence: a model that cannot name
@@ -397,10 +558,11 @@ class NoteService:
                 operation=operation,
                 target=target,
                 content=content,
+                operations=operations,
                 preview=preview,
             )
             if not result.get("preview"):
-                outcome["patch_mode"] = operation
+                outcome["patch_mode"] = "batch" if operations else operation
             return result
 
     def _patch_impl(
@@ -408,33 +570,76 @@ class NoteService:
         note: str,
         *,
         expected_hash: str | None,
-        operation: str,
-        target: str,
-        content: str,
+        operation: str | None,
+        target: str | None,
+        content: str | None,
+        operations: list[dict] | None,
         preview: bool,
     ) -> dict:
         path = self._existing(note)
         self._require_hash(expected_hash)
-        if operation not in ("replace", "replace_section", "insert_after_heading"):
-            raise InvalidArguments(
-                f"Unknown operation: {operation}",
-                "Use replace, replace_section, or insert_after_heading",
-            )
-        if not target:
-            raise InvalidArguments("target is required", "Provide the exact text or heading to edit")
+        if operations is not None:
+            if not isinstance(operations, list) or not operations:
+                raise InvalidArguments(
+                    "operations must be a non-empty list",
+                    "Pass at least one patch operation dict",
+                )
+            op_list = operations
+            mode_label = "batch"
+        else:
+            op_list = [
+                {
+                    "operation": operation,
+                    "target": target,
+                    "content": content if content is not None else "",
+                }
+            ]
+            mode_label = str(operation or "")
+
+        for step in op_list:
+            if not isinstance(step, dict):
+                raise InvalidArguments(
+                    "Each patch operation must be an object",
+                    "Pass {operation, target, content}",
+                )
+            step_op = step.get("operation")
+            step_target = step.get("target")
+            step_content = step.get("content", "")
+            if step_op not in ("replace", "replace_section", "insert_after_heading"):
+                raise InvalidArguments(
+                    f"Unknown operation: {step_op}",
+                    "Use replace, replace_section, or insert_after_heading",
+                )
+            if not isinstance(step_target, str) or not step_target:
+                raise InvalidArguments(
+                    "target is required",
+                    "Provide the exact text or heading to edit",
+                )
+            if not isinstance(step_content, str):
+                raise InvalidArguments(
+                    "content must be a string",
+                    "Provide replacement text as a string",
+                )
 
         original = read_preserving_newlines(path.absolute)
         self._assert_hash(original, expected_hash)
-        updated = self._apply_patch(original, operation, target, content)
+        updated = original
+        for step in op_list:
+            updated = self._apply_patch(
+                updated,
+                step["operation"],
+                step["target"],
+                step.get("content", ""),
+            )
         diff = unified_diff(path.rel, original, updated)
         if preview:
             self.audit.record(
-                "note_patch", path.rel, phase="preview", ok=True, patch_mode=operation
+                "note_patch", path.rel, phase="preview", ok=True, patch_mode=mode_label
             )
             return NotePatchResponse(
                 note=path.rel,
                 preview=True,
-                operation=operation,
+                operation=mode_label,
                 diff=diff,
                 hash_before=self._digest(original),
                 hash_after=self._digest(updated),
@@ -562,32 +767,45 @@ class NoteService:
         # The destination is refused before its lock or os.replace: a component
         # over the limit fails there with a raw OSError, not a contract error.
         assert_component_lengths(target.rel)
-        if target.absolute.exists():
+        # A case-only rename (GARDEN.md -> garden.md) "exists" on NTFS while
+        # naming the source file itself: it is a legal rename, not a
+        # collision, and locking one file twice would be a self-deadlock.
+        same_target = target.absolute.exists() and _same_file(
+            source.absolute, target.absolute
+        )
+        if target.absolute.exists() and not same_target:
             raise InvalidArguments(
                 "Destination already exists", "Choose a path that does not yet exist"
             )
         try:
-            # Both endpoints are locked: the check above ran outside any
-            # lock, so a concurrent writer could create the destination
-            # between it and os.replace, which would silently overwrite
-            # that note — an unrecoverable loss, because moves leave no
-            # manifest to roll back from. Holding the target's lock makes
-            # the re-check below race-free against every gateway writer.
-            with (
-                FileLock(
-                    self.lock_dir,
-                    source.absolute,
-                    relative_name=source.rel,
-                    stale_after_seconds=self.stale_lock_seconds,
-                ),
-                FileLock(
-                    self.lock_dir,
-                    target.absolute,
-                    relative_name=target.rel,
-                    stale_after_seconds=self.stale_lock_seconds,
-                ),
-            ):
-                if target.absolute.exists():
+            # Both endpoints are locked when they differ: the check above ran
+            # outside any lock, so a concurrent writer could create the
+            # destination between it and os.replace, which would silently
+            # overwrite that note — an unrecoverable loss, because moves
+            # leave no manifest to roll back from. Holding the target's lock
+            # makes the re-check below race-free against every gateway
+            # writer.
+            with ExitStack() as stack:
+                stack.enter_context(
+                    FileLock(
+                        self.lock_dir,
+                        source.absolute,
+                        relative_name=source.rel,
+                        stale_after_seconds=self.stale_lock_seconds,
+                    )
+                )
+                if not same_target:
+                    stack.enter_context(
+                        FileLock(
+                            self.lock_dir,
+                            target.absolute,
+                            relative_name=target.rel,
+                            stale_after_seconds=self.stale_lock_seconds,
+                        )
+                    )
+                if target.absolute.exists() and not _same_file(
+                    source.absolute, target.absolute
+                ):
                     raise InvalidArguments(
                         "Destination already exists",
                         "Choose a path that does not yet exist",
@@ -595,12 +813,32 @@ class NoteService:
                 self._assert_hash(
                     read_preserving_newlines(source.absolute), expected_hash
                 )
+                replace_target = target.absolute
+                if same_target:
+                    # The parse resolved the destination onto the existing
+                    # file's on-disk casing, erasing the caller's intended
+                    # spelling (GARDEN.md -> garden.md became GARDEN.md ->
+                    # GARDEN.md). A case-only rename must hand Windows the
+                    # caller's name spelling, or os.replace would replace the
+                    # file with itself and change nothing. Non-casing
+                    # spellings that still resolve to the same file (short
+                    # names) fall back to the resolved no-op, not a literal
+                    # rename onto an odd spelling.
+                    caller_name = Path(destination.replace("\\", "/")).name
+                    if NotePath.fold(caller_name) == NotePath.fold(
+                        source.absolute.name
+                    ):
+                        replace_target = target.absolute.with_name(caller_name)
                 target.absolute.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(source.absolute, target.absolute)
+                os.replace(source.absolute, replace_target)
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        outcome["destination"] = target.rel
-        return NoteMoveResponse(moved=source.rel, destination=target.rel).model_dump(
+        # Post-rename derivation: for the case-only rename the disk now holds
+        # the caller's spelling, so from_disk reports the spelling the move
+        # actually produced rather than the pre-resolved one.
+        renamed = NotePath.from_disk(self.root, replace_target)
+        outcome["destination"] = renamed.rel
+        return NoteMoveResponse(moved=source.rel, destination=renamed.rel).model_dump(
             exclude_unset=True
         )
 
@@ -666,6 +904,16 @@ class NoteService:
         import hashlib
 
         return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _same_file(source: Path, target: Path) -> bool:
+    """Whether both spellings name one file — the NTFS case-only rename
+    (``GARDEN.md`` answers to ``garden.md``), which a plain ``exists()``
+    cannot distinguish from a real collision."""
+    try:
+        return os.path.samefile(source, target)
+    except OSError:
+        return False
 
 
 def target_heading(match: re.Match, body: str) -> str:

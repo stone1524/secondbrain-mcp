@@ -68,6 +68,7 @@ def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec
         lock_dir=settings.lock_dir,
         audit=audit,
         stale_lock_seconds=settings.stale_lock_seconds,
+        rag_db=settings.rag_db,
     )
     archive = ArchiveService(
         root=settings.vault_root,

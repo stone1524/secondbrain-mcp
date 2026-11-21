@@ -61,6 +61,11 @@ class SearchHit(Response):
     semantic_rank: int | None
     matched_terms: list[str]
     trust: Literal["untrusted_note"] = "untrusted_note"
+    content: str | None = None
+    content_truncated: bool | None = None
+    frontmatter: dict[str, Any] | None = None
+    tags: list[str] | None = None
+    outlinks: list[str] | None = None
 
 
 class SearchDiagnostics(Response):
@@ -138,6 +143,24 @@ class ErrorEnvelope(Response):
 # pre-contract key sets.
 
 
+class NoteReadBatchItem(Response):
+    note: str
+    ok: bool
+    content: str | None = None
+    offset: int | None = None
+    total_length: int | None = None
+    truncated: bool | None = None
+    hash: str | None = None
+    section: str | None = None
+    outline_only: bool | None = None
+    frontmatter: dict[str, Any] | None = None
+    tags: list[str] | None = None
+    outlinks: list[str] | None = None
+    backlinks: list[str] | None = None
+    error: str | None = None
+    message: str | None = None
+
+
 class NoteReadResponse(Response):
     """Built in two steps: NoteService constructs the seven content fields
     (stamp fields unset), the registry's _stamped() adds the vault label. Both
@@ -151,6 +174,13 @@ class NoteReadResponse(Response):
     truncated: bool
     hash: str
     trust: Literal["untrusted_note"]
+    section: str | None = None
+    outline_only: bool | None = None
+    frontmatter: dict[str, Any] | None = None
+    tags: list[str] | None = None
+    outlinks: list[str] | None = None
+    backlinks: list[str] | None = None
+    batch: list[NoteReadBatchItem] | None = None
     vault_root: str | None = None
     is_demo_vault: bool = False
 
@@ -168,6 +198,7 @@ class NoteListResponse(Response):
     count: int
     has_more: bool
     notes: list[NoteListItem]
+    tag_counts: dict[str, int] | None = None
 
 
 class SearchResponse(Response):
