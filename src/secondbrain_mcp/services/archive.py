@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from ..contracts import ArchiveResponse, RestoreResponse
+from ..contracts import ArchiveBatchItem, ArchiveResponse, RestoreResponse
 from ..core.atomic import write_atomic
 from ..core.audit import AuditLog, audited
 from ..core.errors import (
@@ -426,11 +426,19 @@ class ArchiveService:
             write_atomic(
                 manifest_path, json.dumps(manifest, ensure_ascii=False, indent=2)
             )
-        outcome["batch_id"] = manifest.get("batch_id")
+        batch_id = manifest.get("batch_id")
+        if batch_id is not None and not isinstance(batch_id, str):
+            # The id is echoed metadata, never a driver of the restore, but it
+            # feeds a str-typed contract: a wrong-typed id used to raise the
+            # contract's ValidationError here — after every os.replace had
+            # already landed, telling the caller a finished restore failed.
+            # Coerce, so a completed restore reports itself as completed.
+            batch_id = str(batch_id)
+        outcome["batch_id"] = batch_id
         outcome["restored"] = len(restored)
         outcome["dry_run"] = dry_run
         return RestoreResponse(
-            batch_id=manifest.get("batch_id"),
+            batch_id=batch_id,
             dry_run=dry_run,
             restored=len(restored),
             results=results,
@@ -465,8 +473,8 @@ class ArchiveService:
                     }
                 )
                 continue
-            batches.append(
-                {
+            try:
+                info = {
                     "batch_id": manifest.get("batch_id", file.stem),
                     "at": manifest.get("at"),
                     "state": manifest.get("state"),
@@ -475,7 +483,29 @@ class ArchiveService:
                         item.get("count", 0) for item in manifest.get("restores", [])
                     ),
                 }
-            )
+                # The contract is the guard: a manifest that parses can still
+                # carry wrong-typed fields (at=5, restores="x"), and those
+                # used to escape to the registry's ArchiveBatchItem validation
+                # as an opaque tool error — one poisoned manifest killing the
+                # whole listing. ValidationError subclasses ValueError, so the
+                # same except arm covers the builtin len/sum failures too.
+                ArchiveBatchItem.model_validate(info)
+            except (TypeError, AttributeError, ValueError) as error:
+                # Field-level sibling of the parse guard above: same A35
+                # rule, a batch that cannot be described surfaces as a
+                # placeholder instead of taking discovery down with it.
+                batches.append(
+                    {
+                        "batch_id": file.stem,
+                        "at": None,
+                        "state": "malformed",
+                        "entries": 0,
+                        "restored": 0,
+                        "error": _manifest_error_field(error),
+                    }
+                )
+                continue
+            batches.append(info)
         return batches
 
     # ---------- helpers ----------

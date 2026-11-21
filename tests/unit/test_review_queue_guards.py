@@ -13,6 +13,7 @@ scan and the timestamp parsing helpers (review.py's untested arms).
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from pathlib import Path
@@ -100,6 +101,67 @@ def test_queue_reports_a_non_object_cleanup_scan(tmp_path: Path) -> None:
     payload = ReviewService(root=root).queue()
     kinds = [item["kind"] for item in payload["items"]]
     assert "cleanup_scan_invalid" in kinds, payload
+
+
+# ---------- field-level guards (the contract's str arms) ----------
+
+
+def test_queue_reports_malformed_cleanup_candidate_entries(tmp_path: Path) -> None:
+    """A machine-written candidate with a wrong-typed field (category=5) is
+    the field-level sibling of the non-object guard: it used to reach
+    ReviewItemDetail's str|None and turn the whole queue into an opaque tool
+    error. The file gets the structured refusal, never a crash."""
+    root = tmp_path / "vault"
+    _seed(root)
+    (root / "90_Agent/review/cleanup-candidates-latest.json").write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-11-21T00:00:00Z",
+                "candidates": [{"category": 5, "note": "a.md", "reason": "stale"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = ReviewService(root=root).queue()
+    kinds = [item["kind"] for item in payload["items"]]
+    assert "cleanup_scan_invalid" in kinds, payload
+    assert "cleanup_candidate" not in kinds, payload
+
+
+def test_queue_reports_a_non_list_cleanup_candidates_container(tmp_path: Path) -> None:
+    """candidates as a non-list used to die at the slice/iteration with a bare
+    TypeError — the same untrusted file, the same structured refusal."""
+    root = tmp_path / "vault"
+    _seed(root)
+    (root / "90_Agent/review/cleanup-candidates-latest.json").write_text(
+        '{"generated_at": "2026-11-21T00:00:00Z", "candidates": {"a": 1}}',
+        encoding="utf-8",
+    )
+    payload = ReviewService(root=root).queue()
+    kinds = [item["kind"] for item in payload["items"]]
+    assert "cleanup_scan_invalid" in kinds, payload
+
+
+def test_queue_with_a_non_string_generated_stamp_reports_unknown_age(
+    tmp_path: Path,
+) -> None:
+    """generated_at feeds _age_days(str.replace); a wrong-typed stamp used to
+    crash the queue with a bare AttributeError. Entries with healthy fields
+    keep flowing — only the age falls back to unknown."""
+    root = tmp_path / "vault"
+    _seed(root)
+    (root / "90_Agent/review/cleanup-candidates-latest.json").write_text(
+        json.dumps(
+            {
+                "generated_at": 12345,
+                "candidates": [{"category": "c", "note": "a.md", "reason": "stale"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = ReviewService(root=root).queue()
+    item = next(i for i in payload["items"] if i["kind"] == "cleanup_candidate")
+    assert item["age_days"] is None, payload
 
 
 # ---------- aging-inbox scan body ----------

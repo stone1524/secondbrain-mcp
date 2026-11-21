@@ -113,6 +113,49 @@ def test_list_batches_is_newest_first_and_honours_the_limit(tmp_path: Path) -> N
     ]
 
 
+def test_list_batches_reports_wrong_typed_manifest_fields_as_placeholders(
+    tmp_path: Path,
+) -> None:
+    """A manifest that parses but carries wrong-typed fields (at=5) used to
+    escape to the registry's ArchiveBatchItem validation as an opaque tool
+    error, taking the whole listing down — the field-level sibling of the
+    unreadable guard, same A35 rule."""
+    service = make_service(tmp_path)
+    done = archive_one(service, "00_Inbox/a.md")
+    manifest_path = service.manifest_root / f"{done['manifest']}.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["at"] = 5
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    listed = service.list_batches()
+
+    assert listed[0]["state"] == "malformed", listed
+    assert listed[0]["batch_id"] == done["manifest"], listed
+    assert listed[0]["error"], listed
+
+
+def test_restore_reports_completion_despite_a_wrong_typed_batch_id(
+    tmp_path: Path,
+) -> None:
+    """batch_id is echoed metadata: a wrong-typed id in the manifest used to
+    raise the response contract's ValidationError after every os.replace had
+    already landed, telling the caller a finished restore failed. The
+    response must report the restore as completed, id stringified."""
+    service = make_service(tmp_path)
+    done = archive_one(service, "00_Inbox/a.md")
+    manifest_path = service.manifest_root / f"{done['manifest']}.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["batch_id"] = 12345
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    restored = service.restore(done["manifest"], dry_run=False)
+
+    assert restored["restored"] == 1, restored
+    assert restored["batch_id"] == "12345", restored
+    assert (service.root / "00_Inbox/a.md").exists()
+    assert not (service.root / "98_Archive/00_Inbox/a.md").exists()
+
+
 # ---------- restore on a corrupt manifest (A35) ----------
 
 

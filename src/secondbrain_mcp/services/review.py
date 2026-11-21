@@ -163,10 +163,33 @@ class ReviewService:
                     "action": "Re-run the nightly collector",
                 }
             ]
+        # The untrusted boundary ends here: decode, encoding and object-ness
+        # are guarded above, but a machine-written entry with a wrong-typed
+        # field (category=5) used to reach ReviewItemDetail's str|None and
+        # turn the whole queue into an opaque tool error, and a non-string
+        # generated_at crashed _age_days at stamp.replace. A field-level
+        # violation means the writer is broken: the file gets the same
+        # structured refusal a decode failure produces, never a crash.
+        candidates = data.get("candidates", [])
+        if not isinstance(candidates, list) or any(
+            not isinstance(candidate, dict)
+            or not _is_optional_str(candidate.get("category"))
+            or not _is_optional_str(candidate.get("reason"))
+            for candidate in candidates
+        ):
+            return [
+                {
+                    "kind": "cleanup_scan_invalid",
+                    "summary": "Cleanup candidate file has malformed entries",
+                    "source": CLEANUP_LATEST,
+                    "age_days": None,
+                    "action": "Re-run the nightly collector",
+                }
+            ]
         generated = data.get("generated_at")
-        age = _age_days(generated)
+        age = _age_days(generated if isinstance(generated, str) else None)
         items: list[dict] = []
-        for candidate in data.get("candidates", [])[:50]:
+        for candidate in candidates[:50]:
             items.append(
                 {
                     "kind": "cleanup_candidate",
@@ -218,6 +241,10 @@ def _frontmatter_value(content: str, key: str) -> str | None:
     pattern = re.compile(rf"^{re.escape(key)}:\s*(.+)$", re.MULTILINE)
     match = pattern.search(content[:end])
     return match.group(1).strip().strip('"').strip("'") if match else None
+
+
+def _is_optional_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
 
 
 def _age_days(stamp: str | None) -> int | None:

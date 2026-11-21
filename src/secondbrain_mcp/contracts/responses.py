@@ -4,9 +4,10 @@ Before this module the response dicts were assembled inline at fifteen sites
 across five modules (registry, notes, archive, review, index), so no single
 place knew what a tool's answer looked like. Here is that place: one pydantic
 model per tool, values unchanged. Field order follows the existing key order
-on every arm except one — search's empty-success arm, where ``empty_reason``
-now precedes the vault stamp instead of closing the payload (key sets and
-values are identical everywhere; JSON object order carries no semantics).
+on every arm except two — search's empty-success arm, where ``empty_reason``
+now precedes the vault stamp, and note_patch's applied arm, where ``diff``
+precedes ``applied``/``hash`` — key sets and values are identical everywhere;
+JSON object order carries no semantics.
 
 Dump rule: construction sites call ``model_dump(exclude_unset=True)`` so a
 field the arm never passed stays *absent* from the payload — the pre-contract

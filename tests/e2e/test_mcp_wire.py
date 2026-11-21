@@ -263,6 +263,20 @@ def test_output_schema_published_for_every_tool(client) -> None:
         assert isinstance(schema, dict) and schema.get("type") == "object", (
             f"{tool['name']} publishes no object-rooted outputSchema: {schema}"
         )
+        # The cross-tool error envelope is deliberately not any tool's
+        # contract: it must stay out of every published schema, or clients
+        # would start expecting isError as a regular response field.
+        props = schema.get("properties", {})
+        assert "isError" not in props and "error" not in props, (
+            f"{tool['name']} publishes the cross-tool error envelope inside its outputSchema"
+        )
+    # Content, not just presence: the vault stamp is what makes a silent
+    # demo-vault fallback visible, so is_demo_vault must be required, while
+    # vault_root (unset when no root is configured) stays optional.
+    search_schema = next(t for t in tools if t["name"] == "search")["outputSchema"]
+    required = search_schema.get("required", [])
+    assert "is_demo_vault" in required, required
+    assert "vault_root" not in required, required
 
 
 def test_wire_json_is_compact_and_structured(client) -> None:
@@ -294,6 +308,9 @@ def test_gateway_error_body_is_compact_and_flagged(client) -> None:
         },
     )
     assert result.get("isError") is True
+    assert result.get("structuredContent") is None, (
+        "the error envelope is cross-tool and deliberately outside every outputSchema"
+    )
     assert "\n" not in raw, "error bodies pay the same token tax"
     payload = json.loads(raw)
     assert payload["error"]["code"] == "HASH_CONFLICT"
