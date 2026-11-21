@@ -48,6 +48,9 @@ eval/*.json
 # CI 每次用 --report eval-report.json 重写的仓库根报告（lexical-only 跑出的全零 recall 具误导性）
 /eval-report.json
 
+# uv 锁文件（决策 2026-10-26：不入库；packaging/smoke.py 用 uv build 时本地重新生成）
+uv.lock
+
 # 临时转储：openssl 导出的 TLS 根 CA 主题串（审计依赖证书链时用，无脚本产出）
 _subjects.txt
 site-packages_subjects.txt
