@@ -53,12 +53,10 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
         # 16KiB pages, stamped only while the file is empty — on any existing
         # file the pragma is a silent no-op (repaging needs VACUUM). It must
         # precede journal_mode=WAL: entering WAL writes the header and freezes
-        # the page size. AB arm cache64_ps16: wall 38.6s vs 41.5s cache-alone
-        # on the 10k tier (tmp/round7/acc1-before), db 208.5MB vs 211.8MB.
+        # the page size.
         connection.execute("PRAGMA page_size=16384")
-    # 64MiB page cache (negative = KiB). The 10k cold rebuild's superlinear
-    # tail lives in _write_one's b-tree inserts under the 2MiB default cache:
-    # the cache64 AB arm cut that phase 24.4s -> 15.9s (acc1-before, 10k).
+    # 64MiB page cache (negative = KiB) cuts 10k b-tree insert tail 24.4s -> 15.9s
+    # under _write_one's b-tree inserts (acc1-before, 10k).
     connection.execute("PRAGMA cache_size=-65536")
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=NORMAL")
@@ -68,10 +66,12 @@ def connect(db_path: Path | str) -> sqlite3.Connection:
 
 def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connection:
     connection = connect(db_path)
+    if not force and _schema_ready(connection):
+        return connection
     if force:
         connection.executescript(
             """
-            DROP TABLE IF EXISTS postings;
+            DROP TABLE IF EXISTS postings; DROP TABLE IF EXISTS document_meta;
             DROP TABLE IF EXISTS embeddings;
             DROP TABLE IF EXISTS chunks;
             DROP TABLE IF EXISTS documents;
@@ -135,6 +135,17 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
             prefix_scheme TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS document_meta (
+            path TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT '',
+            note_type TEXT NOT NULL DEFAULT '',
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            outlinks_json TEXT NOT NULL DEFAULT '[]',
+            frontmatter_json TEXT NOT NULL DEFAULT '{}'
+        );
+        CREATE INDEX IF NOT EXISTS idx_document_meta_status ON document_meta(status);
+        CREATE INDEX IF NOT EXISTS idx_document_meta_type ON document_meta(note_type);
         """
     )
     stored = get_meta(connection, "schema_version")
@@ -150,6 +161,28 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
         set_meta(connection, "schema_version", str(SCHEMA_VERSION))
         connection.commit()
     return connection
+
+
+_CORE_TABLES = frozenset(
+    {"meta", "documents", "chunks", "postings", "embeddings", "model_meta", "document_meta"}
+)
+
+
+def _schema_ready(connection: sqlite3.Connection) -> bool:
+    """Fast path for read-path initialize(): skip the 45-line DDL script when
+    every core table already exists and meta.schema_version matches."""
+    try:
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if not _CORE_TABLES.issubset(tables):
+            return False
+        return get_meta(connection, "schema_version") == str(SCHEMA_VERSION)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def ensure_write_path_indexes(connection: sqlite3.Connection) -> None:

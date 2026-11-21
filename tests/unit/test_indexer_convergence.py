@@ -293,3 +293,70 @@ def test_warm_scan_report_shape_is_unchanged_by_the_snapshot_scan(
         2,
         0,
     )
+
+
+def test_warm_scan_skips_file_reads_when_size_and_mtime_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When size and mtime match the stored documents row and the document is
+    complete, _scan must short-circuit without reading file bytes or hashing."""
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    one = vault / "10_Notes/one.md"
+    two = vault / "10_Notes/two.md"
+    one.write_text("# One\n\n第一篇内容。\n", encoding="utf-8")
+    two.write_text("# Two\n\n第二篇内容。\n", encoding="utf-8")
+    db = tmp_path / "index.db"
+
+    first = index_vault(vault, db)
+    assert first.indexed == 2
+
+    reads: list[str] = []
+    real_read_bytes = Path.read_bytes
+
+    def counting_read_bytes(self: Path) -> bytes:
+        reads.append(self.name)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    warm = index_vault(vault, db)
+    assert warm.indexed == 0
+    assert warm.unchanged == 2
+    assert reads == [], f"warm scan must not read unchanged files, read: {reads}"
+
+    # Mutate one file: only the mutated file may be read on the next incremental run.
+    two.write_text("# Two\n\n第二篇内容已更新，长度变化。\n", encoding="utf-8")
+    reads.clear()
+    incremental = index_vault(vault, db)
+    assert incremental.indexed == 1
+    assert incremental.unchanged == 1
+    assert set(reads) == {"two.md"}
+
+
+def test_initialize_skips_ddl_executescript_when_schema_is_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """initialize() runs on every search and index_status call. Once the
+    database is initialized at SCHEMA_VERSION, subsequent initialize(force=False)
+    calls must skip the 45-line CREATE TABLE/INDEX executescript."""
+    from secondbrain_mcp.index.schema import initialize
+
+    db = tmp_path / "index.db"
+    conn1 = initialize(db)
+    conn1.close()
+
+    statements: list[str] = []
+    real_connect = sqlite3.connect
+
+    def tracing_connect(*args, **kwargs):
+        conn = real_connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", tracing_connect)
+    conn2 = initialize(db)
+    conn2.close()
+
+    ddl = [s for s in statements if "CREATE TABLE" in s or "CREATE INDEX" in s]
+    assert ddl == [], f"warm initialize() must skip DDL executescript, ran: {ddl}"
+

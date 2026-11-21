@@ -30,8 +30,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..core.policy import IndexDecision, NotePath, Zone, index_decision
+from ..core.policy import (
+    IndexDecision,
+    NotePath,
+    VaultPathError,
+    Zone,
+    index_decision,
+    read_allowed,
+)
 from .embed import Embedder, LexicalOnlyEmbedder
+from .graph import encode_document_meta
 from .schema import (
     bump_generation,
     ensure_write_path_indexes,
@@ -106,9 +114,10 @@ class _ScanSnapshot:
     when no snapshot is supplied, keeping standalone calls correct.
     """
 
-    documents: dict[str, tuple[str, int, str]]  # path -> (content_hash, active, embed_state)
+    documents: dict[str, tuple[str, int, str, int, float]]  # path -> (content_hash, active, embed_state, size, mtime)
     chunk_counts: dict[str, int]  # path -> live (active=1) chunk count
     embed_gaps: dict[str, int]  # path -> live chunks without an embedding
+    meta_paths: set[str] = field(default_factory=set)  # paths present in document_meta
 
 
 class Indexer:
@@ -202,6 +211,28 @@ class Indexer:
                     visited.add(note.rel)
                     continue
                 decision = IndexDecision.LEXICAL_ONLY
+            if not force and snapshot is not None:
+                row = snapshot.documents.get(note.rel)
+                if (
+                    row is not None
+                    and row[1] == 1
+                    and note.rel in snapshot.meta_paths
+                ):
+                    try:
+                        st = os.stat(file)
+                    except FileNotFoundError:
+                        report.vanished += 1
+                        continue
+                    if (
+                        row[3] == st.st_size
+                        and row[4] == st.st_mtime
+                        and self._is_complete(
+                            connection, note.rel, row[0], decision, snapshot
+                        )
+                    ):
+                        visited.add(note.rel)
+                        report.unchanged += 1
+                        continue
             try:
                 payload = file.read_bytes()
             except FileNotFoundError:
@@ -212,8 +243,13 @@ class Indexer:
 
             visited.add(note.rel)
             content_hash = sha256_bytes(payload)
-            if not force and self._is_complete(
-                connection, note.rel, content_hash, decision, snapshot
+            if (
+                not force
+                and snapshot is not None
+                and note.rel in snapshot.meta_paths
+                and self._is_complete(
+                    connection, note.rel, content_hash, decision, snapshot
+                )
             ):
                 report.unchanged += 1
                 continue
@@ -232,9 +268,15 @@ class Indexer:
 
     def _load_snapshot(self, connection: sqlite3.Connection) -> _ScanSnapshot:
         documents = {
-            row["path"]: (row["content_hash"], row["active"], row["embed_state"])
+            row["path"]: (
+                row["content_hash"],
+                row["active"],
+                row["embed_state"],
+                row["size"],
+                row["mtime"],
+            )
             for row in connection.execute(
-                "SELECT path, content_hash, active, embed_state FROM documents"
+                "SELECT path, content_hash, active, embed_state, size, mtime FROM documents"
             )
         }
         chunk_counts = {
@@ -253,8 +295,15 @@ class Indexer:
                     " AND id NOT IN (SELECT chunk_id FROM embeddings) GROUP BY path"
                 )
             }
+        meta_paths = {
+            row["path"]
+            for row in connection.execute("SELECT path FROM document_meta")
+        }
         return _ScanSnapshot(
-            documents=documents, chunk_counts=chunk_counts, embed_gaps=embed_gaps
+            documents=documents,
+            chunk_counts=chunk_counts,
+            embed_gaps=embed_gaps,
+            meta_paths=meta_paths,
         )
 
     def _is_complete(
@@ -368,6 +417,14 @@ class Indexer:
                 embed_state,
             ),
         )
+        status, note_type, tags_json, outlinks_json, frontmatter_json = (
+            encode_document_meta(content)
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO document_meta(path, status, note_type,"
+            " tags_json, outlinks_json, frontmatter_json) VALUES(?, ?, ?, ?, ?, ?)",
+            (rel, status, note_type, tags_json, outlinks_json, frontmatter_json),
+        )
         report.indexed += 1
         report.chunks += len(chunks)
         report.details.setdefault("embed_state", {})
@@ -387,6 +444,7 @@ class Indexer:
             (rel,),
         )
         connection.execute("DELETE FROM chunks WHERE path = ?", (rel,))
+        connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
 
     def _embed(
         self,
@@ -474,8 +532,147 @@ class Indexer:
                 " (SELECT id FROM chunks WHERE path = ?)",
                 (rel,),
             )
+            connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
             deactivated += 1
         return deactivated
+
+
+    def backfill_document_meta(self) -> IndexReport:
+        """Fill ``document_meta`` rows for active documents that lack them —
+        the in-place upgrade path for a database written before the table
+        existed. Reads current disk content but never re-chunks or re-embeds;
+        a path that is private or cannot be read gets an empty row so the
+        count converges (the missing-row probe would otherwise re-trigger
+        every search). Bumps generation so every per-index-state cache
+        invalidates."""
+        connection = initialize(self.db_path)
+        report = IndexReport()
+        try:
+            rows = connection.execute(
+                "SELECT d.path FROM documents d"
+                " LEFT JOIN document_meta m ON m.path = d.path"
+                " WHERE d.active = 1 AND m.path IS NULL"
+            ).fetchall()
+            filled = 0
+            for row in rows:
+                rel = row["path"]
+                if not read_allowed(rel):
+                    # Never read through the private boundary, even to index
+                    # a row some non-gateway writer left behind.
+                    content = ""
+                else:
+                    try:
+                        content = (self.vault_root / rel).read_text(
+                            encoding="utf-8", errors="replace"
+                        )
+                    except OSError:
+                        content = ""
+                status, note_type, tags_json, outlinks_json, frontmatter_json = (
+                    encode_document_meta(content)
+                )
+                connection.execute(
+                    "INSERT OR REPLACE INTO document_meta(path, status, note_type,"
+                    " tags_json, outlinks_json, frontmatter_json)"
+                    " VALUES(?, ?, ?, ?, ?, ?)",
+                    (rel, status, note_type, tags_json, outlinks_json, frontmatter_json),
+                )
+                filled += 1
+            report.details["meta_backfilled"] = filled
+            if filled:
+                report.generation = bump_generation(connection)
+            else:
+                stored = get_meta(connection, "generation")
+                report.generation = int(stored) if stored else 0
+            connection.commit()
+            return report
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def rebuild_paths(
+        self, paths: list[str], *, include_archive: bool = False
+    ) -> IndexReport:
+        """Re-index exactly the given vault-relative paths — the targeted arm
+        of the per-path dirty markers. A path whose file is gone retires its
+        rows; a path that left index scope (e.g. moved into the archive while
+        archive rows were never requested) retires them too. The caller
+        (registry._ensure_index) holds the index-rebuild lock and has already
+        verified the schema stamp, so this never runs against a database the
+        read path would refuse. Bumps generation so every per-index-state
+        cache invalidates."""
+        connection = initialize(self.db_path)
+        report = IndexReport()
+        try:
+            self._reconcile_model(connection, report)
+            for rel in paths:
+                if not rel:
+                    continue
+                file = self.vault_root / rel
+                if not file.is_file():
+                    report.vanished += 1
+                    report.deactivated += self._deactivate_one(connection, rel)
+                    continue
+                try:
+                    note = NotePath.from_resolved_root(self.vault_root, file)
+                except (VaultPathError, ValueError):
+                    report.skipped += 1
+                    continue
+                if note.rel != rel:
+                    # Case-only rename (NTFS answers to any casing): the
+                    # requested spelling is stale even though the file exists
+                    # under it — retire its row so one file keeps one identity.
+                    report.deactivated += self._deactivate_one(connection, rel)
+                decision = index_decision(note.key)
+                if decision is IndexDecision.SKIP:
+                    # The archive arm mirrors rebuild(): a caller that asked
+                    # for archived history gets lexical rows for it; anything
+                    # else that left index scope just retires its rows.
+                    if not (include_archive and note.zone is Zone.ARCHIVE):
+                        report.skipped += 1
+                        report.deactivated += self._deactivate_one(
+                            connection, note.rel
+                        )
+                        continue
+                    decision = IndexDecision.LEXICAL_ONLY
+                self._write_one(
+                    connection, {"rel": note.rel, "decision": decision}, report
+                )
+            report.details["visited"] = len([path for path in paths if path])
+            report.generation = bump_generation(connection)
+            connection.commit()
+            return report
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def _deactivate_one(self, connection: sqlite3.Connection, rel: str) -> int:
+        """Retire one document's rows by exact spelling — the targeted-path
+        sibling of ``_deactivate_vanished``'s set-difference pass. Same row
+        discipline: chunks/documents flip active, postings/embeddings and
+        document_meta rows are deleted."""
+        row = connection.execute(
+            "SELECT active FROM documents WHERE path = ?", (rel,)
+        ).fetchone()
+        if row is None or row["active"] == 0:
+            return 0
+        connection.execute("UPDATE chunks SET active = 0 WHERE path = ?", (rel,))
+        connection.execute("UPDATE documents SET active = 0 WHERE path = ?", (rel,))
+        connection.execute(
+            "DELETE FROM postings WHERE chunk_id IN"
+            " (SELECT id FROM chunks WHERE path = ?)",
+            (rel,),
+        )
+        connection.execute(
+            "DELETE FROM embeddings WHERE chunk_id IN"
+            " (SELECT id FROM chunks WHERE path = ?)",
+            (rel,),
+        )
+        connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
+        return 1
 
 
 def index_vault(

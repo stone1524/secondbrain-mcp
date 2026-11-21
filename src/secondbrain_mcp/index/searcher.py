@@ -218,8 +218,7 @@ class Hit:
             "score": round(self.score, 6),
             "lexical_score": round(self.lexical_score, 6),
             "semantic_score": round(self.semantic_score, 6),
-            "lexical_rank": self.lexical_rank,
-            "semantic_rank": self.semantic_rank,
+            "lexical_rank": self.lexical_rank, "semantic_rank": self.semantic_rank,
             "matched_terms": self.matched_terms,
             "trust": self.trust,
         }
@@ -232,6 +231,7 @@ class Query:
     include_archive: bool = False
     limit: int = 8
     mode: str = "hybrid"  # hybrid | lexical
+    filters: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,20 +332,20 @@ class Searcher:
     # ---------- public ----------
 
     def search(self, query: Query) -> tuple[list[Hit], SearchDiagnostics]:
-        _schema_stamp_guard(self.db_path)
-        connection = initialize(self.db_path)
+        # Single connection: guard and initialize on one handle.
+        connection = _open_guarded_connection(self.db_path)
         try:
             generation = self._generation(connection)
             tokens = self._tokenize(query.text)
+            scope, filter_hits = _prepare_scope_and_filter_only(connection, self, generation, query, tokens)
             if not tokens:
-                return [], SearchDiagnostics(
-                    scope_reason="empty_query",
-                    lexical_candidates=0,
+                return filter_hits, SearchDiagnostics(
+                    scope_reason=_scope_reason_for(query, bool(query.filters)),
+                    lexical_candidates=len(filter_hits),
                     semantic_candidates=0,
                     semantic_enabled=False,
                     gates_applied=(),
                 )
-            scope = self._scope(query)
             note_bodies = self._note_bodies(connection, generation)
             lexical = self._lexical(
                 connection,
@@ -1160,11 +1160,27 @@ class Searcher:
             note_body = note_bodies.get(note, entry["body_chars"])
             if note_body < self.stub_body_chars:
                 score *= self.stub_penalty
+            # Query-aware excerpt window: the fixed head cut hid the very term
+            # that matched whenever it sat past char 900 of a long chunk, and a
+            # term-less excerpt forced a follow-up note_read the hit itself
+            # should have answered. Center the window on the first matched
+            # term when it lands deep; early matches keep the head unchanged.
+            excerpt_source = entry["content"]
+            if len(excerpt_source) > 900 and entry["matched"]:
+                lowered = excerpt_source.lower()
+                position = -1
+                for term in sorted(entry["matched"]):
+                    found_at = lowered.find(term)
+                    if found_at >= 0:
+                        position = found_at
+                        break
+                if position > 600:
+                    excerpt_source = excerpt_source[max(0, position - 300) : position + 600]
             hits.append(
                 Hit(
                     note=note,
                     heading=entry["heading"] or None,
-                    excerpt=entry["content"][:900],
+                    excerpt=excerpt_source[:900],
                     content_hash=entry["content_hash"],
                     updated_at=entry["updated_at"],
                     score=score,
@@ -1188,6 +1204,29 @@ class Searcher:
         from .text import tokenize
 
         return tokenize(text)
+
+    def _meta_rows(self, connection: sqlite3.Connection, generation: int) -> list[tuple]:
+        """One per-index-state snapshot of the active documents' parsed
+        metadata — the row source for structured and backlink filters.
+
+        Keyed like ``_stats_cache``: ``(PRAGMA schema_version, generation)``.
+        A force rebuild bumps schema_version via DDL while restarting the
+        generation counter, an incremental rebuild bumps generation, and a
+        read bumps neither — so a long-lived Searcher can never serve the
+        previous index's metadata. Private rows are refused at load time
+        (graph.load_active_meta_rows), once, not per query."""
+        from .graph import load_active_meta_rows
+
+        key = (
+            connection.execute("PRAGMA schema_version").fetchone()[0],
+            generation,
+        )
+        cache = getattr(self, "_meta_rows_cache", None)
+        if cache is not None and cache.get("key") == key:
+            return cache["rows"]
+        rows = load_active_meta_rows(connection)
+        self._meta_rows_cache = {"key": key, "rows": rows}
+        return rows
 
 
 # ---------- schema-stamp read guard ----------
@@ -1287,3 +1326,126 @@ def _schema_stamp_guard(db_path: Path) -> None:
         ) from error
     finally:
         connection.close()
+
+
+_SEARCH_CORE_TABLES = frozenset(
+    {"meta", "documents", "chunks", "postings", "embeddings", "model_meta"}
+)
+
+
+def _scope_reason_for(query: Query, has_filters: bool) -> str:
+    if not has_filters:
+        return "empty_query"
+    if query.prefixes:
+        return "explicit_prefixes"
+    return "include_archive" if query.include_archive else "default"
+
+
+def _prepare_scope_and_filter_only(
+    connection: sqlite3.Connection,
+    searcher,
+    generation: int,
+    query: Query,
+    tokens: list[str],
+) -> tuple[callable, list[Hit]]:
+    from .graph import filter_metadata_rows, filter_only_entries
+
+    if not query.filters:
+        return searcher._scope(query), []
+    matched = filter_metadata_rows(
+        searcher._meta_rows(connection, generation), **query.filters
+    )
+    if matched is None:
+        return searcher._scope(query), []
+    base_scope = searcher._scope(query)
+
+    def filtered_scope(note: str) -> bool:
+        return note in matched and base_scope(note)
+
+    if tokens:
+        return filtered_scope, []
+    entries = filter_only_entries(connection, matched, base_scope, query.limit)
+    hits = [
+        Hit(
+            note=entry["note"],
+            heading=entry["heading"],
+            excerpt=entry["excerpt"],
+            content_hash=entry["content_hash"],
+            updated_at=entry["updated_at"],
+            score=1.0,
+            lexical_score=0.0,
+            semantic_score=0.0,
+            lexical_rank=idx,
+            semantic_rank=None,
+            matched_terms=[],
+        )
+        for idx, entry in enumerate(entries)
+    ]
+    return filtered_scope, hits
+
+
+def _open_guarded_connection(db_path: Path) -> sqlite3.Connection:
+    """Open one connection for Searcher.search(), enforcing the schema-stamp
+    read guard on the same handle so a healthy query opens SQLite once."""
+    if not db_path.exists():
+        return initialize(db_path)
+    connection = connect(db_path)
+    try:
+        tables = {
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if "meta" not in tables:
+            connection.close()
+            return initialize(db_path)
+        stamped = get_meta(connection, "schema_version")
+        if stamped is None:
+            connection.close()
+            return initialize(db_path)
+        if int(stamped) != SCHEMA_VERSION:
+            raise GatewayError(
+                code="INDEX_UNAVAILABLE",
+                message=(
+                    "index schema stamp does not match this gateway; search"
+                    " refused to open the database through initialize(),"
+                    " which would DROP the mismatched index"
+                ),
+                recovery=(
+                    "Call index_rebuild so the schema stamp matches this"
+                    " gateway, then search again"
+                ),
+                details={
+                    "db_path": str(db_path),
+                    "stamped_schema_version": int(stamped),
+                    "expected_schema_version": SCHEMA_VERSION,
+                },
+            )
+        if not _SEARCH_CORE_TABLES.issubset(tables):
+            connection.close()
+            return initialize(db_path)
+        return connection
+    except GatewayError:
+        connection.close()
+        raise
+    except Exception as error:
+        connection.close()
+        raise GatewayError(
+            code="INDEX_UNAVAILABLE",
+            message=(
+                "index meta could not be inspected"
+                f" ({type(error).__name__}: {error}); search refused to open"
+                " the database through initialize() as a precaution — the"
+                " index was left untouched"
+            ),
+            recovery=(
+                "Resolve the inspection failure, or call index_rebuild once"
+                " the lock is free"
+            ),
+            details={
+                "db_path": str(db_path),
+                "error": f"{type(error).__name__}: {error}",
+            },
+        ) from error
+

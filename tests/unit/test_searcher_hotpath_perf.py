@@ -281,3 +281,59 @@ def test_paths_by_chunk_rides_the_vector_cache(tmp_path) -> None:
     assert searcher._cache["paths_by_chunk"] == dict(
         zip(searcher._cache["ids"], searcher._cache["paths"], strict=True)
     )
+
+
+def test_searcher_and_registry_minimize_sqlite_connections_per_query(
+    tmp_path, monkeypatch
+) -> None:
+    """A healthy search must not open 4-5 SQLite connections per call.
+    Searcher.search() directly opens 1 connection; registry dispatch("search")
+    with include_archive=True on an already-indexed archive opens at most 2
+    (1 registry health probe + 1 searcher query connection)."""
+    import sqlite3
+
+    from secondbrain_mcp.adapters.mcp_stdio import build_registry, dispatch
+    from secondbrain_mcp.core.config import Settings
+
+    vault = _make_vault(tmp_path)
+    _write_note(vault, "98_Archive/old.md", "# 归档\n\nalpha archived note\n")
+    state = tmp_path / "state"
+    settings = Settings(
+        vault_root=vault.resolve(),
+        state_root=state,
+        agent_label="perf",
+        rag_db=state / "index.db",
+        audit_log=state / "logs" / "audit.jsonl",
+        lock_dir=state / "locks",
+        semantic_enabled=False,
+    )
+    registry, _ = build_registry(settings)
+    dispatch("index_rebuild", {}, registry)
+    # Prime archive index once
+    dispatch("search", {"query": "alpha", "include_archive": True}, registry)
+
+    connect_calls = {"count": 0}
+    real_connect = sqlite3.connect
+
+    def counting_connect(*args, **kwargs):
+        connect_calls["count"] += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counting_connect)
+
+    # Direct Searcher.search: exactly 1 connection
+    searcher = Searcher(settings.rag_db, embedder=None)
+    hits, _ = searcher.search(Query(text="alpha", mode="lexical"))
+    assert hits
+    assert connect_calls["count"] == 1, (
+        f"Searcher.search should open 1 connection, opened {connect_calls['count']}"
+    )
+
+    # Full tool dispatch with include_archive=True: at most 2 connections
+    connect_calls["count"] = 0
+    payload = dispatch("search", {"query": "alpha", "include_archive": True}, registry)
+    assert payload["hits"]
+    assert connect_calls["count"] <= 2, (
+        f"dispatch('search') should open <=2 connections, opened {connect_calls['count']}"
+    )
+

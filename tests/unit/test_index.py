@@ -313,6 +313,43 @@ def test_title_holder_beats_cross_referencer(tmp_path: Path) -> None:
     assert hits[0].note == "10_Notes/topic.md", "the title holder must outrank the quoters"
 
 
+def test_excerpt_windows_around_a_late_match(tmp_path: Path) -> None:
+    """P1-3: a hit whose first matched term sits past the fixed 900-char head
+    window must still carry that term in its excerpt — the excerpt is the
+    evidence an AI reads to decide whether a note_read is worth the tokens,
+    and a term-less excerpt forced exactly that follow-up."""
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    body = "x" * 1500 + " needle " + "y" * 250
+    (vault / "10_Notes/needle.md").write_text(
+        f"# Needle Note\n\n{body}\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    hits, _ = Searcher(db).search(Query(text="needle"))
+    assert hits and hits[0].note == "10_Notes/needle.md"
+    assert "needle" in hits[0].excerpt, hits[0].excerpt[:120]
+
+
+def test_excerpt_keeps_the_head_when_the_match_is_early(tmp_path: Path) -> None:
+    """The windowing must not move shallow matches: a term inside the head
+    window keeps the excerpt anchored at char 0, byte-identical to the old
+    fixed cut."""
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    body = "needle " + "y" * 1000
+    (vault / "10_Notes/early.md").write_text(
+        f"# Early\n\n{body}\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    hits, _ = Searcher(db).search(Query(text="needle"))
+    assert hits and hits[0].note == "10_Notes/early.md"
+    assert hits[0].excerpt.startswith("needle")
+
+
 def test_wrapper_query_resolves_to_named_note(tmp_path: Path) -> None:
     """「关于X的内容」/「那篇讲X的笔记」 are real user phrasings; the wrapper is
     noise and X — the note's name — is the request. Stripping it recovers the
