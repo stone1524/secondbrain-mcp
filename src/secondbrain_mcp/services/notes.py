@@ -820,15 +820,23 @@ class NoteService:
                     # spelling (GARDEN.md -> garden.md became GARDEN.md ->
                     # GARDEN.md). A case-only rename must hand Windows the
                     # caller's name spelling, or os.replace would replace the
-                    # file with itself and change nothing. Non-casing
-                    # spellings that still resolve to the same file (short
-                    # names) fall back to the resolved no-op, not a literal
-                    # rename onto an odd spelling.
+                    # file with itself and change nothing. A same-file
+                    # spelling that is NOT a pure case difference (8.3 short
+                    # names, trailing-dot forms) is refused: reporting success
+                    # while changing nothing would be a false ok, and
+                    # literally renaming onto it is worse.
                     caller_name = Path(destination.replace("\\", "/")).name
                     if NotePath.fold(caller_name) == NotePath.fold(
                         source.absolute.name
                     ):
                         replace_target = target.absolute.with_name(caller_name)
+                    else:
+                        raise InvalidArguments(
+                            "Destination names the same file under a spelling"
+                            " that is not a case-only rename",
+                            "Use the exact current spelling with different"
+                            " casing, or choose a new name",
+                        )
                 target.absolute.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source.absolute, replace_target)
         except LockConflictError as error:

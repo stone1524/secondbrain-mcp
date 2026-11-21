@@ -252,27 +252,36 @@ def _ensure_index(
             stale2, archive_missing2, meta_missing2, pending2 = _probe_index_health(
                 indexer.db_path, indexer.vault_root, include_archive=include_archive
             )
+            acted = None
             if stale2 or archive_missing2:
                 indexer.rebuild(include_archive=include_archive)
                 _mark_index_clean(indexer.db_path)
+                acted = "rebuilt" if stale2 else "archive"
             elif pending2:
                 indexer.rebuild_paths(pending2, include_archive=include_archive)
                 _mark_index_clean(indexer.db_path)
+                acted = "targeted"
             elif meta_missing2:
                 # No mutation markers to consume in this arm; the backfill
                 # itself bumps generation so every per-index cache invalidates.
                 indexer.backfill_document_meta()
+                acted = "backfill"
     except LockConflictError:
         return "index rebuild is running in another process; results may be partial"
     except Exception as error:  # noqa: BLE001 - a failed repair must not kill the read
         return f"lazy index rebuild failed: {error}; results may be missing"
-    if stale:
+    # The note names the arm that actually ran, not the arm the unlocked probe
+    # suggested — pending and meta_missing can coexist and repair one layer
+    # per pass, each with its own honest note.
+    if acted == "rebuilt":
         return _REBUILT_NOTE
-    if pending:
+    if acted == "targeted":
         return _TARGETED_NOTE
-    if archive_missing:
+    if acted == "archive":
         return _ARCHIVE_NOTE
-    return _BACKFILL_NOTE
+    if acted == "backfill":
+        return _BACKFILL_NOTE
+    return None
 
 
 def _archive_indexed(db_path) -> bool:

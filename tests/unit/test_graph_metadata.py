@@ -11,6 +11,7 @@ from secondbrain_mcp.index.graph import (
     extract_tags,
     extract_wikilinks,
     link_matches_target,
+    load_tags_map,
     parse_frontmatter,
 )
 from secondbrain_mcp.index.indexer import index_vault
@@ -152,3 +153,55 @@ def test_indexer_populates_and_backfills_document_meta_table(tmp_path: Path) -> 
         assert count == 1
     finally:
         conn.close()
+
+
+def test_load_tags_map_refuses_private_rows(tmp_path: Path) -> None:
+    """Review Major-2: load_tags_map is the one meta loader without a
+    read_allowed filter — the same defense-in-depth every sibling applies
+    (load_active_meta_rows refuses private rows at load time). A hand-seeded
+    private row must not surface in the mapping."""
+    from secondbrain_mcp.index.schema import initialize
+
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    (vault / "10_Notes/open.md").write_text(
+        "---\ntags: [alpha]\n---\n\n# Open\n\nbody\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    connection = initialize(db)
+    try:
+        connection.execute(
+            "INSERT INTO document_meta(path, status, note_type, tags_json,"
+            " outlinks_json, frontmatter_json) VALUES(?, '', '', ?, '[]', '{}')",
+            ("95_Private/secret.md", '["leak"]'),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    mapping = load_tags_map(db)
+    assert mapping is not None
+    assert "95_Private/secret.md" not in mapping
+    assert mapping["10_Notes/open.md"] == ["alpha"]
+
+
+def test_load_tags_map_stands_down_for_per_path_markers(tmp_path: Path) -> None:
+    """Review Major-1 (loader side): while per-path markers are pending, the
+    tags map may be stale for exactly those notes, so the loader must return
+    None and force the caller's disk fallback."""
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    (vault / "10_Notes/a.md").write_text(
+        "---\ntags: [alpha]\n---\n\n# A\n\nbody\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    assert load_tags_map(db) == {"10_Notes/a.md": ["alpha"]}
+    (db.parent / "index-dirty-paths").mkdir(parents=True, exist_ok=True)
+    (db.parent / "index-dirty-paths" / "x.marker").write_text(
+        "10_Notes/a.md", encoding="utf-8"
+    )
+    assert load_tags_map(db) is None

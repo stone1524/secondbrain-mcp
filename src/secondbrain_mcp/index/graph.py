@@ -326,6 +326,11 @@ def load_tags_map(rag_db: Path | None) -> dict[str, list[str]] | None:
         connection.close()
     mapping: dict[str, list[str]] = {}
     for row in rows:
+        # Defense in depth, same posture as load_active_meta_rows: the private
+        # zone must not surface through a tags mapping even for rows some
+        # non-gateway writer seeded.
+        if not read_allowed(row["path"]):
+            continue
         try:
             tags = json.loads(row["tags_json"] or "[]")
         except (json.JSONDecodeError, TypeError):
@@ -580,7 +585,8 @@ def resolve_note_links_from_vault(
     if (
         rag_db is not None
         and rag_db.exists()
-        and not (rag_db.parent / "index-dirty").exists()
+        and not (rag_db.parent / DIRTY_MARKER_NAME).exists()
+        and not (rag_db.parent / DIRTY_PATHS_DIR_NAME).exists()
     ):
         try:
             conn = connect(rag_db)

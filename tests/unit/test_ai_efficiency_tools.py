@@ -237,3 +237,41 @@ def test_note_list_tag_aggregation_uses_sqlite_document_meta(
     assert reads == [], (
         f"tag aggregation must come from SQLite document_meta, read: {reads}"
     )
+
+
+def test_include_links_reads_fresh_state_after_a_targeted_mutation(tools) -> None:
+    """Review Major-1: a per-path mutation leaves only index-dirty-paths
+    markers; the include_links SQLite fast path must stand down for those
+    too, or it serves the pre-write document_meta rows — the caller would see
+    the note's links as they were before its own edit until some later search
+    happened to repair the index."""
+    registry, _ = tools
+    read = dispatch("note_read", {"note": "10_Notes/target.md"}, registry)
+    patched = dispatch(
+        "note_patch",
+        {
+            "note": "10_Notes/target.md",
+            "expected_hash": read["hash"],
+            "operation": "insert_after_heading",
+            "target": "核心规范",
+            "content": "新增出链 [[20_Areas/caller]] 与标签 #fresh-tag。",
+            "preview": False,
+        },
+        registry,
+    )
+    assert patched.get("isError") is not True, patched
+
+    res = dispatch(
+        "note_read",
+        {"note": "10_Notes/target.md", "include_links": True},
+        registry,
+    )
+    assert "20_Areas/caller" in res["outlinks"], res["outlinks"]
+    assert "fresh-tag" in res["tags"], res["tags"]
+
+    caller = dispatch(
+        "note_read",
+        {"note": "20_Areas/caller.md", "include_links": True},
+        registry,
+    )
+    assert "10_Notes/target.md" in caller["backlinks"], caller["backlinks"]
