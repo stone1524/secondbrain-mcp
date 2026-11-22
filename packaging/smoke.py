@@ -6,8 +6,9 @@ Exercises the artifact a user actually installs, not the source checkout, so
   1. ``uv build`` produces a wheel in ``dist/``.
   2. A throwaway venv in a temp directory is created with ``uv venv`` and the
      wheel installed with ``uv pip install`` (dependencies resolve from PyPI;
-     when the direct connection fails the subprocess is retried once with
-     ``HTTPS_PROXY=http://127.0.0.1:7897`` scoped to that subprocess only).
+     when the direct connection fails the subprocess is retried once through
+     PROXY_URL — an explicitly configured proxy wins, else the local SakuraCat
+     port — scoped to that subprocess only).
   3. The fresh venv's python imports ``secondbrain_mcp.adapters.mcp_stdio``.
   4. The stdio server is launched against a temp *copy* of ``demo-vault``
      (``SB_RAG_SEMANTIC=0``); JSON-RPC ``initialize`` + ``tools/list`` must
@@ -40,7 +41,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_VAULT = REPO_ROOT / "demo-vault"
-PROXY_URL = "http://127.0.0.1:7897"
+# PyPI retry proxy: an explicitly configured proxy wins; the fallback is the
+# local SakuraCat port (12450). The old hardcode pointed at 7897 — the vortex
+# helper's port, which truncates TLS to several hosts and was never a proxy
+# this machine could rely on.
+PROXY_URL = (
+    os.environ.get("HTTPS_PROXY")
+    or os.environ.get("HTTP_PROXY")
+    or "http://127.0.0.1:12450"
+)
 # Stop before the 3-minute ceiling so the final JSON line always gets printed.
 BUDGET_SECONDS = 170.0
 BUILD_TIMEOUT = 90.0
