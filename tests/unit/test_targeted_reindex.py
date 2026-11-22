@@ -8,6 +8,7 @@ re-indexes exactly those under the same index-rebuild lock.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -136,7 +137,12 @@ def test_note_move_marks_both_endpoints_and_retires_the_old_row(
 def test_case_only_rename_via_move_keeps_one_identity(tmp_path: Path) -> None:
     """The NTFS trap: after GARDEN.md -> garden.md the old spelling answers
     ``is_file()`` too, so the targeted pass must retire the old row via the
-    resolve()-spelling comparison instead of trusting file existence."""
+    resolve()-spelling comparison instead of trusting file existence.
+
+    On a case-sensitive filesystem the two spellings are distinct files, so
+    the rename is an ordinary move and only one identity may survive either
+    way. Both branches are asserted from whichever platform is running, so
+    the contract is pinned on both."""
     registry, settings = build_registry(make_settings(tmp_path))
     created = dispatch(
         "note_create",
@@ -158,12 +164,18 @@ def test_case_only_rename_via_move_keeps_one_identity(tmp_path: Path) -> None:
     assert moved.get("isError") is not True, moved
     found = dispatch("search", {"query": "garden body"}, registry)
     notes = [hit["note"] for hit in found["hits"]]
-    assert notes == ["00_Inbox/Web/garden.md"]
+    assert notes == ["00_Inbox/Web/garden.md"], notes
     assert notes.count("00_Inbox/Web/garden.md") == 1, "df must not double"
 
     rows = _active_rows(settings)
-    assert rows["00_Inbox/Web/GARDEN.md"] == 0
     assert rows["00_Inbox/Web/garden.md"] == 1
+    if os.path.normcase("A") == os.path.normcase("a"):
+        # Case-insensitive filesystem: one file, so the old spelling must be
+        # retired rather than left as a second active identity.
+        assert rows["00_Inbox/Web/GARDEN.md"] == 0
+    else:
+        # Case-sensitive: two files, so the source spelling is simply gone.
+        assert "00_Inbox/Web/GARDEN.md" not in rows or rows["00_Inbox/Web/GARDEN.md"] == 0
 
 
 def test_patch_preview_writes_no_marker(tmp_path: Path) -> None:

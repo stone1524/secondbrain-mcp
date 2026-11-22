@@ -18,6 +18,7 @@ entirely by simply omitting the argument.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -471,7 +472,20 @@ class NoteService:
         else:
             try:
                 handle = os.open(path.absolute, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
+            except OSError as open_error:
+                if open_error.errno != errno.EEXIST:
+                    # The UTF-16 gate above is Win32's rule. A POSIX
+                    # filesystem caps a component at 255 *bytes*, so a name
+                    # that clears the Win32 gate can still fail here with
+                    # ENAMETOOLONG — and a raw OSError escaping dispatch is
+                    # the SDK's opaque "Error executing tool", the exact shape
+                    # the error contract exists to prevent.
+                    raise InvalidArguments(
+                        f"Filename is not materializable on this filesystem"
+                        f" ({open_error.strerror or open_error})",
+                        "Shorten the filename (byte length counts, not just"
+                        " character count)",
+                    ) from open_error
                 # Production hard-failed here, so a re-run could never recover.
                 # The candidate carries "-{index}" on top of the caller's stem,
                 # so a name that passed the gate on its own (a 252-unit stem is
@@ -767,13 +781,17 @@ class NoteService:
         # The destination is refused before its lock or os.replace: a component
         # over the limit fails there with a raw OSError, not a contract error.
         assert_component_lengths(target.rel)
-        # A case-only rename (GARDEN.md -> garden.md) "exists" on NTFS while
-        # naming the source file itself: it is a legal rename, not a
-        # collision, and locking one file twice would be a self-deadlock.
-        same_target = target.absolute.exists() and _same_file(
+        # A case-only rename (GARDEN.md -> garden.md) names the source file on
+        # NTFS: a legal rename, not a collision. On a case-sensitive
+        # filesystem the two spellings are distinct files, but the lock layer
+        # still folds them to one key (locking.py keys on lower()), so taking
+        # both locks would self-deadlock there instead. Either way exactly one
+        # lock may be held, so "same target" means "one lock file".
+        same_file = target.absolute.exists() and _same_file(
             source.absolute, target.absolute
         )
-        if target.absolute.exists() and not same_target:
+        same_lock = _same_lock_target(source.absolute, target.absolute)
+        if target.absolute.exists() and not (same_file or same_lock):
             raise InvalidArguments(
                 "Destination already exists", "Choose a path that does not yet exist"
             )
@@ -794,7 +812,7 @@ class NoteService:
                         stale_after_seconds=self.stale_lock_seconds,
                     )
                 )
-                if not same_target:
+                if not same_lock:
                     stack.enter_context(
                         FileLock(
                             self.lock_dir,
@@ -814,7 +832,7 @@ class NoteService:
                     read_preserving_newlines(source.absolute), expected_hash
                 )
                 replace_target = target.absolute
-                if same_target:
+                if same_lock:
                     # The parse resolved the destination onto the existing
                     # file's on-disk casing, erasing the caller's intended
                     # spelling (GARDEN.md -> garden.md became GARDEN.md ->
@@ -922,6 +940,18 @@ def _same_file(source: Path, target: Path) -> bool:
         return os.path.samefile(source, target)
     except OSError:
         return False
+
+
+def _same_lock_target(source: Path, target: Path) -> bool:
+    """Whether both paths hash to one lock file.
+
+    FileLock keys on ``str(target).lower()`` so Windows cannot take two locks
+    for one file. On a case-sensitive filesystem that folding still merges
+    ``GARDEN.md`` and ``garden.md`` into a single key — two *distinct* files
+    that would then self-deadlock if both were locked. Anything the lock layer
+    treats as one target must be treated as one target here too.
+    """
+    return str(source).lower() == str(target).lower()
 
 
 def target_heading(match: re.Match, body: str) -> str:
