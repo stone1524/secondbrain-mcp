@@ -205,3 +205,75 @@ def test_load_tags_map_stands_down_for_per_path_markers(tmp_path: Path) -> None:
         "10_Notes/a.md", encoding="utf-8"
     )
     assert load_tags_map(db) is None
+
+
+def test_load_note_graph_meta_prefilters_outlink_rows_before_json_loads(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Backlink discovery must not json.loads the outlinks of every document
+    in the vault: rows whose JSON cannot contain the target stem are skipped
+    before parsing. link_matches_target only accepts an outlink whose text
+    contains the target's stem (full-path or bare-stem form both end in it),
+    so the skip is a necessary-condition filter — it can never drop a true
+    backlink. The lowering is Python's (Unicode-correct); SQLite's lower()
+    folds ASCII only and would have dropped non-ASCII-cased outlinks."""
+    import secondbrain_mcp.index.graph as graph_mod
+    from secondbrain_mcp.index.embed import LexicalOnlyEmbedder
+    from secondbrain_mcp.index.schema import connect
+
+    vault = tmp_path / "vault"
+    (vault / "10_Notes").mkdir(parents=True)
+    (vault / "10_Notes/target.md").write_text("# Target\n\nbody\n", encoding="utf-8")
+    (vault / "10_Notes/linker.md").write_text(
+        "# Linker\n\nsee [[target]]\n", encoding="utf-8"
+    )
+    for i in range(20):
+        (vault / f"10_Notes/other-{i}.md").write_text(
+            f"# Other {i}\n\nsee [[unrelated-{i}]]\n", encoding="utf-8"
+        )
+    db = tmp_path / "index.db"
+    index_vault(vault, db, embedder=LexicalOnlyEmbedder())
+
+    loads = {"n": 0}
+    original_loads = graph_mod.json.loads
+
+    def counting_loads(*args, **kwargs):
+        loads["n"] += 1
+        return original_loads(*args, **kwargs)
+
+    monkeypatch.setattr(graph_mod.json, "loads", counting_loads)
+    conn = connect(db)
+    try:
+        _, _, _, backlinks = graph_mod.load_note_graph_meta(
+            conn, "10_Notes/target.md", "# Target\n\nbody\n"
+        )
+    finally:
+        conn.close()
+    assert backlinks == ["10_Notes/linker.md"]
+    assert loads["n"] <= 2, (
+        f"json.loads ran {loads['n']} times — once per vault row, not per candidate"
+    )
+
+
+def test_load_tags_map_scopes_rows_to_the_requested_folder(tmp_path: Path) -> None:
+    """A folder-scoped tag map must read only that subtree's rows — and the
+    LIKE pattern must escape % and _ so a folder named with wildcards matches
+    literally (web_old must not match a sibling webXold)."""
+    vault = tmp_path / "vault"
+    (vault / "web_old").mkdir(parents=True)
+    (vault / "webXold").mkdir(parents=True)
+    (vault / "elsewhere").mkdir(parents=True)
+    (vault / "web_old/note.md").write_text(
+        "---\ntags: [old]\n---\n\n# Old\n\nbody\n", encoding="utf-8"
+    )
+    (vault / "webXold/note.md").write_text(
+        "---\ntags: [sibling]\n---\n\n# Sibling\n\nbody\n", encoding="utf-8"
+    )
+    (vault / "elsewhere/note.md").write_text(
+        "---\ntags: [far]\n---\n\n# Far\n\nbody\n", encoding="utf-8"
+    )
+    db = tmp_path / "index.db"
+    index_vault(vault, db)
+
+    mapping = load_tags_map(db, folder_prefix="web_old")
+    assert mapping == {"web_old/note.md": ["old"]}, mapping

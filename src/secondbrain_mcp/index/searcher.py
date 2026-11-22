@@ -1225,8 +1225,34 @@ class Searcher:
         if cache is not None and cache.get("key") == key:
             return cache["rows"]
         rows = load_active_meta_rows(connection)
-        self._meta_rows_cache = {"key": key, "rows": rows}
+        self._meta_rows_cache = {
+            "key": key,
+            "rows": rows,
+            # Path-keyed parsed view for the include_content enrichment: the
+            # registry hands this to _enrich_search_hits when THIS query had
+            # filters (the load above then ran on that query's own
+            # connection, so the map is current by construction), and
+            # enrichment reads parsed rows from memory instead of opening a
+            # second SQLite connection and re-parsing the JSON columns.
+            "by_path": {
+                row[0]: {"frontmatter": row[6], "tags": row[4], "outlinks": row[5]}
+                for row in rows
+            },
+        }
         return rows
+
+    def cached_meta_by_path(self) -> dict[str, dict] | None:
+        """The path-keyed parsed metadata map of the index state this Searcher
+        last loaded meta rows for, or None when it never did. The registry
+        passes it to the include_content enrichment only alongside a filtered
+        query — the load that filled this map ran on that query's own
+        connection, so the map is current by construction; a filterless query
+        must keep the bounded SQL fallback, because a map left over from an
+        earlier generation would serve one-write-stale metadata."""
+        cache = getattr(self, "_meta_rows_cache", None)
+        if cache is None:
+            return None
+        return cache.get("by_path")
 
 
 # ---------- schema-stamp read guard ----------

@@ -244,6 +244,51 @@ def test_obsidian_config_is_never_enumerated(tmp_path: Path) -> None:
     assert ".obsidian" not in json.dumps(listed).lower()
 
 
+def test_note_list_never_descends_into_a_private_subtree(
+    tools, monkeypatch
+) -> None:
+    """The walk must prune 95_Private at the directory level: the private
+    zone is refused at the policy layer anyway, so descending into it only
+    burns a from_disk call per private file. Policy matches a directory named
+    95_private at ANY depth ((?:^|/) rule), so pruning the name at every walk
+    level is zone-correct — and the sibling structure around it still lists."""
+    import secondbrain_mcp.services.notes as notes_mod
+
+    registry, settings = tools
+    for i in range(3):
+        (settings.vault_root / "95_Private" / f"secret-{i}.md").write_text(
+            "private", encoding="utf-8"
+        )
+    nested = settings.vault_root / "10_Notes" / "95_Private"
+    nested.mkdir(parents=True)
+    (nested / "inner.md").write_text(
+        "# inner\n\nsecret-nested-body\n", encoding="utf-8"
+    )
+    (settings.vault_root / "10_Notes" / "visible.md").write_text(
+        "# v\n\nvisible body\n", encoding="utf-8"
+    )
+
+    calls = {"private": 0}
+    original_from_disk = notes_mod.NotePath.from_disk
+
+    def counting_from_disk(root, file):
+        if "95_Private" in str(file):
+            calls["private"] += 1
+        return original_from_disk(root, file)
+
+    monkeypatch.setattr(notes_mod.NotePath, "from_disk", counting_from_disk)
+    listed = dispatch("note_list", {}, registry)
+    monkeypatch.undo()
+
+    assert listed.get("isError") is not True, listed
+    assert calls["private"] == 0, (
+        "the walk must prune private subtrees, not walk and re-refuse them"
+    )
+    dumped = json.dumps(listed, ensure_ascii=False)
+    assert "secret" not in dumped and "inner.md" not in dumped
+    assert any(n["note"] == "10_Notes/visible.md" for n in listed["notes"])
+
+
 def test_no_permanent_delete_anywhere_on_the_surface(tools) -> None:
     """The gateway's whole design point: the only removal is a manifest-backed
     archive. The Node health check asserted this at the wire; assert it here.

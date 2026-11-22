@@ -299,10 +299,19 @@ def encode_document_meta(content: str) -> tuple[str, str, str, str, str]:
     )
 
 
-def load_tags_map(rag_db: Path | None) -> dict[str, list[str]] | None:
+def load_tags_map(
+    rag_db: Path | None, *, folder_prefix: str | None = None
+) -> dict[str, list[str]] | None:
     """Per-note parsed tags from ``document_meta``, or ``None`` when the fast
     path is unavailable (missing database, a pending dirty marker, or an
-    unreadable file) — the caller then falls back to reading each note."""
+    unreadable file) — the caller then falls back to reading each note.
+
+    ``folder_prefix`` scopes the SQL read to that subtree, so note_list with a
+    folder no longer parses every document's tags. The prefix is folded and
+    %-escaped: LIKE wildcards in a folder name must match literally, or
+    "web_old" would match a sibling "webXold". A prefix SQLite's ASCII-only
+    lower() cannot fold (non-ASCII-cased folder names) matches no rows and
+    the caller falls back to disk — graceful, never wrong."""
     from .schema import connect
 
     if rag_db is None or not Path(rag_db).exists():
@@ -317,9 +326,22 @@ def load_tags_map(rag_db: Path | None) -> dict[str, list[str]] | None:
     except sqlite3.Error:
         return None
     try:
-        rows = connection.execute(
-            "SELECT path, tags_json FROM document_meta"
-        ).fetchall()
+        clean_prefix = (folder_prefix or "").replace("\\", "/").strip("/").lower()
+        if clean_prefix:
+            escaped = (
+                clean_prefix.replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            rows = connection.execute(
+                "SELECT path, tags_json FROM document_meta"
+                " WHERE lower(path) LIKE ? ESCAPE '\\'",
+                (escaped + "/%",),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT path, tags_json FROM document_meta"
+            ).fetchall()
     except sqlite3.Error:
         return None
     finally:
@@ -545,6 +567,14 @@ def load_note_graph_meta(
     tags = extract_tags(content)
     outlinks = extract_wikilinks(content)
     backlinks: list[str] = []
+    # A backlink's outlink must contain the target's stem: link_matches_target
+    # accepts a full-path or bare-stem form, both ending in the stem, so the
+    # lowered JSON is a necessary-condition filter. The lowering is Python's
+    # str.lower (Unicode-correct) — SQLite's lower() folds ASCII only and
+    # would have silently dropped non-ASCII-cased outlinks. The skip runs
+    # before json.loads, so an include_links read on a large vault parses the
+    # candidate rows, not every document's outlinks.
+    target_stem = _strip_md_suffix(note_rel).rsplit("/", 1)[-1]
     try:
         rows = connection.execute(
             "SELECT d.path, m.outlinks_json FROM documents d"
@@ -554,6 +584,10 @@ def load_note_graph_meta(
         for row in rows:
             source_path = row["path"]
             if source_path == note_rel or not read_allowed(source_path):
+                continue
+            if target_stem and target_stem not in str(
+                row["outlinks_json"] or ""
+            ).lower():
                 continue
             try:
                 links = json.loads(row["outlinks_json"] or "[]")

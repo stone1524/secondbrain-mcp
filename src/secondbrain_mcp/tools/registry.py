@@ -141,6 +141,22 @@ def _mark_index_dirty(db_path) -> None:
         pass
 
 
+def _archived_paths(result: dict) -> list[str]:
+    """Vault-relative paths an executed archive() moved — both endpoints per
+    entry — or [] when it moved nothing (dry runs plan, skipped entries stay).
+    """
+    if result.get("dry_run") or not result.get("archived"):
+        return []
+    paths: list[str] = []
+    for item in result.get("results", ()):
+        if item.get("status") == "archived":
+            if item.get("note"):
+                paths.append(item["note"])
+            if item.get("destination"):
+                paths.append(item["destination"])
+    return paths
+
+
 def _probe_index_health(
     db_path, vault_root, *, include_archive: bool = False
 ) -> tuple[bool, bool, bool, list[str] | None]:
@@ -183,6 +199,13 @@ def _probe_index_health(
                 "SELECT path FROM documents WHERE active = 1 LIMIT 50"
             ).fetchall()
         ]
+        # Paths named in pending markers are about to be handled by the
+        # targeted arm (rebuild_paths retires the vanished ones), so they are
+        # not evidence of a wrong-vault or wiped-vault index: counting them
+        # made archiving a vault's only notes look like a wholesale wipe and
+        # forced a full rebuild over the pending markers.
+        pending_set = set(pending or ())
+        paths = [path for path in paths if path not in pending_set]
         if bool(paths) and not any((vault_root / path).exists() for path in paths):
             return True, include_archive, False, pending
         # document_meta completeness: every _write_one pass writes a row, so
@@ -498,6 +521,14 @@ def build_tools(
         stamp the vault label, and render the final dict."""
         return model(**data, **_vault_fields()).model_dump(exclude_unset=True)
 
+    def _active_degraded() -> str | None:
+        """The startup degradation reason, or the reason the lazy embedding
+        backend recorded when its model load failed on first use. The lazy
+        failure is invisible to the startup arm: FastEmbedEmbedder constructs
+        without loading ONNX, so the reason only exists once an encode call
+        ran and set ``degraded_reason`` on the embedder itself."""
+        return degraded_reason or getattr(embedder, "degraded_reason", None)
+
     def search(
         query: str,
         limit: int = 8,
@@ -540,6 +571,7 @@ def build_tools(
             )
         else:
             note = None
+        active_degraded = _active_degraded()
         refusal = (
             None
             if (
@@ -582,8 +614,8 @@ def build_tools(
                 "index_note": note or refusal.index_note,
                 **_vault_fields(),
             }
-            if degraded_reason:
-                fields["degraded_reason"] = degraded_reason
+            if active_degraded:
+                fields["degraded_reason"] = active_degraded
             return SearchResponse(**fields).model_dump(exclude_unset=True)
         hits, diagnostics = searcher.search(
             Query(
@@ -597,7 +629,20 @@ def build_tools(
         )
         hit_dicts = [hit.as_dict() for hit in hits]
         if include_content and hit_dicts:
-            _enrich_search_hits(note_service.root, hit_dicts, indexer.db_path)
+            _enrich_search_hits(
+                note_service.root,
+                hit_dicts,
+                indexer.db_path,
+                cached_meta=searcher.cached_meta_by_path() if filters else None,
+            )
+        diagnostics_dict = diagnostics.as_dict()
+        if active_degraded and diagnostics_dict["semantic_enabled"]:
+            # The vector channel failed lazily on this query: encode swallowed
+            # the error and answered nothing. The payload must not keep
+            # promising mode=hybrid while the semantic channel contributed
+            # zero candidates — the same contract the eager-failure arm
+            # serves when the backend is missing at startup.
+            diagnostics_dict["semantic_enabled"] = False
         fields = {
             "query": query,
             "mode": mode,
@@ -605,16 +650,12 @@ def build_tools(
                 prefixes=list(prefixes), include_archive=include_archive
             ),
             "hits": hit_dicts,
-            "diagnostics": diagnostics.as_dict(),
+            "diagnostics": diagnostics_dict,
             "requires_note_read_for_full_evidence": not include_content,
             **_vault_fields(),
         }
-        if degraded_reason and not diagnostics.semantic_enabled:
-            # Why hybrid quietly became lexical: the embedder failed to load
-            # at startup. Without this field the payload promises mode=hybrid
-            # while diagnostics.semantic_enabled says false, and nothing
-            # explains the gap.
-            fields["degraded_reason"] = degraded_reason
+        if active_degraded:
+            fields["degraded_reason"] = active_degraded
         if note:
             fields["index_note"] = note
         if not hits:
@@ -658,40 +699,30 @@ def build_tools(
             prior = fields.get("index_note")
             fields["index_note"] = f"{prior}; {note}" if prior else note
         fields.update(_vault_fields())
-        if degraded_reason:
-            fields["degraded_reason"] = degraded_reason
+        active_degraded = _active_degraded()
+        if active_degraded:
+            fields["degraded_reason"] = active_degraded
         return IndexStatusResponse(**fields).model_dump(exclude_unset=True)
 
-    def tracking(write: bool, result_paths=None):
-        """Call a mutation and mark the index dirty, so the next search repairs.
+    def mutating_path(extractor):
+        """Call a mutation and drop per-path dirty markers for exactly the
+        vault-relative paths the extractor names, so the next search
+        re-indexes those notes alone instead of walking the vault.
 
         Applied at registration rather than inside each service: the write
         services must not know the index exists, and a new mutating tool added
-        later inherits the behaviour by being registered with write=True.
-
-        ``result_paths`` maps a successful result dict to the vault-relative
-        paths it touched: those mutations drop per-path markers so the next
-        search re-indexes exactly those notes instead of walking the vault.
-        ``None`` keeps the whole-index timestamp marker (archive/restore
-        batches, where enumerating every endpoint costs more than one walk).
+        later inherits the behaviour by being registered with an extractor.
+        The extractor maps a successful result dict to the paths it changed;
+        an empty list — dry runs, refusals, planning arms — marks nothing:
+        moving nothing on disk must not force the next search to re-walk the
+        vault. (archive() used to mark the whole index dirty on every call,
+        dry runs included.)
         """
 
         def wrap(handler):
-            if not write:
-                return handler
-
-            if result_paths is None:
-
-                def tracked(*args, **kwargs):
-                    result = handler(*args, **kwargs)
-                    _mark_index_dirty(indexer.db_path)
-                    return result
-
-                return tracked
-
             def tracked_paths(*args, **kwargs):
                 result = handler(*args, **kwargs)
-                changed = result_paths(result) or []
+                changed = extractor(result) or []
                 if changed:
                     _mark_index_dirty_paths(indexer.db_path, changed)
                 return result
@@ -700,10 +731,20 @@ def build_tools(
 
         return wrap
 
-    mutating = tracking(True)
+    def mutating_restore(handler):
+        """Restore keeps the whole-index marker when it executes: its result
+        payload names only the original paths, not the archive-side spellings
+        the move emptied, and a full rebuild also retires archive rows when
+        archived history had been indexed on demand earlier. A dry run marks
+        nothing."""
 
-    def mutating_path(extractor):
-        return tracking(True, result_paths=extractor)
+        def wrapped(*args, **kwargs):
+            result = handler(*args, **kwargs)
+            if not result.get("dry_run") and result.get("restored"):
+                _mark_index_dirty(indexer.db_path)
+            return result
+
+        return wrapped
 
     specs = [
         ToolSpec(
@@ -1051,7 +1092,9 @@ def build_tools(
                 },
                 "required": ["notes"],
             },
-            mutating(lambda notes, dry_run=True: archive.archive(notes, dry_run=dry_run)),
+            mutating_path(_archived_paths)(
+                lambda notes, dry_run=True: archive.archive(notes, dry_run=dry_run)
+            ),
             ArchiveResponse,
         ),
         ToolSpec(
@@ -1068,7 +1111,7 @@ def build_tools(
                     "only": {"type": "string"},
                 },
             },
-            mutating(
+            mutating_restore(
                 lambda batch_id="latest", dry_run=True, only=None: archive.restore(
                     batch_id, dry_run=dry_run, only=only
                 )
@@ -1250,13 +1293,19 @@ def _json_or(raw: str | None, expect, fallback):
 
 
 def _enrich_search_hits(
-    vault_root: Path, hit_dicts: list[dict], db_path: Path | None = None
+    vault_root: Path,
+    hit_dicts: list[dict],
+    db_path: Path | None = None,
+    cached_meta: dict[str, dict] | None = None,
 ) -> None:
     """1-step evidence: attach full content + metadata to each search hit.
 
     Metadata (frontmatter/tags/outlinks) comes from the SQLite document_meta
     rows when the index is clean — zero regex re-parsing per hit; a hit with
-    no row falls back to parsing the content it just read. ``content`` is
+    no row falls back to parsing the content it just read. When the caller
+    supplies ``cached_meta`` (the Searcher's parsed rows for the index state
+    this query itself loaded, so current by construction), the SQL leg is
+    skipped entirely: no second connection, no re-parsed JSON. ``content`` is
     capped at MAX_INCLUDE_CONTENT_CHARS with an explicit ``content_truncated``
     marker, while ``content_hash`` stays the full-file digest so it remains
     valid for note_append/note_patch.
@@ -1273,7 +1322,9 @@ def _enrich_search_hits(
     from ..services.notes import NoteService, read_preserving_newlines
 
     meta_by_path: dict[str, dict] = {}
-    if (
+    if cached_meta is not None:
+        meta_by_path = cached_meta
+    elif (
         db_path is not None
         and db_path.exists()
         and not (db_path.parent / DIRTY_MARKER_NAME).exists()
@@ -1284,7 +1335,11 @@ def _enrich_search_hits(
             try:
                 placeholders = ",".join("?" for _ in hit_dicts)
                 meta_by_path = {
-                    row["path"]: row
+                    row["path"]: {
+                        "frontmatter": _json_or(row["frontmatter_json"], dict, None),
+                        "tags": _json_or(row["tags_json"], list, None),
+                        "outlinks": _json_or(row["outlinks_json"], list, None),
+                    }
                     for row in connection.execute(
                         "SELECT path, tags_json, outlinks_json, frontmatter_json"
                         f" FROM document_meta WHERE path IN ({placeholders})",
@@ -1311,11 +1366,11 @@ def _enrich_search_hits(
         item["content_hash"] = NoteService._digest(content)
         row = meta_by_path.get(note_rel)
         if row is not None:
-            fm = _json_or(row["frontmatter_json"], dict, None)
+            fm = row.get("frontmatter")
             item["frontmatter"] = fm if fm is not None else parse_frontmatter(content)
-            tags = _json_or(row["tags_json"], list, None)
+            tags = row.get("tags")
             item["tags"] = tags if tags is not None else extract_tags(content)
-            links = _json_or(row["outlinks_json"], list, None)
+            links = row.get("outlinks")
             item["outlinks"] = links if links is not None else extract_wikilinks(content)
         else:
             item["frontmatter"] = parse_frontmatter(content)

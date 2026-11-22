@@ -275,3 +275,37 @@ def test_include_links_reads_fresh_state_after_a_targeted_mutation(tools) -> Non
         registry,
     )
     assert "10_Notes/target.md" in caller["backlinks"], caller["backlinks"]
+
+
+def test_include_content_with_filters_reuses_the_searcher_meta_cache(
+    tools, monkeypatch
+) -> None:
+    """A filtered include_content search must enrich its hits from the
+    metadata rows the searcher already loaded for the filters — not open a
+    second SQLite connection after search() closed its own connection."""
+    import secondbrain_mcp.index.schema as schema_mod
+
+    registry, _ = tools
+
+    calls = {"n": 0}
+    original_connect = schema_mod.connect
+
+    def counting_connect(db_path):
+        calls["n"] += 1
+        return original_connect(db_path)
+
+    monkeypatch.setattr(schema_mod, "connect", counting_connect)
+    result = dispatch(
+        "search",
+        {"query": "阶段门", "tags": ["core"], "include_content": True},
+        registry,
+    )
+    assert result.get("isError") is not True, result
+    assert result["hits"], result
+    hit = next(h for h in result["hits"] if h["note"] == "10_Notes/target.md")
+    assert hit["tags"] == ["core", "pcb"], hit
+    assert hit["frontmatter"]["status"] == "confirmed", hit
+    assert calls["n"] == 0, (
+        "enrichment must read the searcher's cached meta rows, not open a "
+        f"connection (opened {calls['n']})"
+    )

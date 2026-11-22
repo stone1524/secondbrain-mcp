@@ -38,7 +38,7 @@ from ..core.policy import (
     index_decision,
     read_allowed,
 )
-from .embed import Embedder, LexicalOnlyEmbedder
+from .embed import Embedder, EmbedderUnavailable, FastEmbedEmbedder, LexicalOnlyEmbedder
 from .graph import encode_document_meta
 from .schema import (
     bump_generation,
@@ -167,8 +167,28 @@ class Indexer:
         if not self.has_semantic_backend:
             return
         stored = get_meta(connection, "model_fingerprint")
-        active = self.embedder.info.fingerprint
+        try:
+            active = self.embedder.info.fingerprint
+        except EmbedderUnavailable:
+            # A lazily-loaded backend that cannot load has no real fingerprint;
+            # the per-document encode failures below carry the state instead.
+            return
         if stored and stored != active:
+            if (
+                isinstance(self.embedder, FastEmbedEmbedder)
+                and self.embedder._model is None
+                and self.embedder.degraded_reason is None
+            ):
+                # The fingerprint came from the known-dims table, not from a
+                # loaded session: deleting stored vectors on a table-only
+                # fingerprint would destroy the index if the table entry were
+                # ever wrong. The first encode re-probes the real dim and
+                # either writes under the verified fingerprint or fails loud
+                # with the stored vectors intact.
+                report.details["vectors_dropped"] = (
+                    "model fingerprint changed (deferred to first encode)"
+                )
+                return
             connection.execute("DELETE FROM embeddings")
             connection.commit()
             report.details["vectors_dropped"] = "model fingerprint changed"
@@ -389,10 +409,16 @@ class Indexer:
             # from (heading, content) here dropped the document title — the title
             # of an H1-over-H2 note lives in neither field — so the note stayed
             # unfindable by its own name even though its token_count counted it.
-            for term, frequency in chunk.term_frequencies:
-                connection.execute(
+            # One executemany per chunk instead of one execute per posting: a
+            # long note's postings run to thousands of rows, and each
+            # Python->SQLite call boundary dominated the write loop.
+            if chunk.term_frequencies:
+                connection.executemany(
                     "INSERT INTO postings(chunk_id, term, tf) VALUES(?, ?, ?)",
-                    (chunk_id, term, frequency),
+                    [
+                        (chunk_id, term, frequency)
+                        for term, frequency in chunk.term_frequencies
+                    ],
                 )
             inserted.append((chunk_id, chunk.content))
 

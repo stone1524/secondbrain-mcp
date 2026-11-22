@@ -256,3 +256,121 @@ def test_blocked_targeted_reindex_still_answers_from_the_old_index(
     # Honest partial answer: the pre-write index still matches the query.
     assert [hit["note"] for hit in found["hits"]] == [created["created"]]
     assert _marker_paths(settings), "the marker must survive a blocked re-index"
+
+
+def test_archive_and_restore_dry_run_write_no_dirty_markers(tmp_path: Path) -> None:
+    """dry_run=True (the default) moves nothing on disk, so it must not mark
+    the index dirty — not with the whole-index timestamp marker, and not with
+    per-path markers. The old tracking wrapper marked unconditionally after
+    every archive() call, dry runs included, forcing the next search into a
+    full vault walk for a query that planned but changed nothing."""
+    registry, settings = build_registry(make_settings(tmp_path))
+    created = dispatch(
+        "note_create",
+        {"folder": "Web", "filename": "a.md", "content": "# A\n\narchive dry run body"},
+        registry,
+    )
+    dispatch("index_rebuild", {}, registry)
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+
+    plan = dispatch(
+        "archive",
+        {"notes": [{"note": created["created"], "hash": read["hash"]}], "dry_run": True},
+        registry,
+    )
+    assert plan.get("isError") is not True, plan
+    assert plan["dry_run"] is True
+    assert not (settings.rag_db.parent / "index-dirty").exists(), (
+        "a dry-run archive must not mark the whole index dirty"
+    )
+    assert _marker_paths(settings) == [], "a dry-run archive marks no paths"
+
+    done = dispatch(
+        "archive",
+        {"notes": [{"note": created["created"], "hash": read["hash"]}], "dry_run": False},
+        registry,
+    )
+    assert done.get("isError") is not True, done
+
+    restore_plan = dispatch("restore", {"batch_id": "latest", "dry_run": True}, registry)
+    assert restore_plan.get("isError") is not True, restore_plan
+    assert not (settings.rag_db.parent / "index-dirty").exists(), (
+        "a dry-run restore must not mark the whole index dirty"
+    )
+
+
+def test_archive_execute_uses_targeted_path_markers_without_a_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Executing an archive must drop per-path markers for both endpoints and
+    let the next search re-index through rebuild_paths — zero os.walk — while
+    the archived note leaves the default answer scope."""
+    registry, settings = build_registry(make_settings(tmp_path))
+    created = dispatch(
+        "note_create",
+        {"folder": "Web", "filename": "arch.md", "content": "# Arch\n\nuniqueivable token"},
+        registry,
+    )
+    dispatch("index_rebuild", {}, registry)
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+
+    done = dispatch(
+        "archive",
+        {"notes": [{"note": created["created"], "hash": read["hash"]}], "dry_run": False},
+        registry,
+    )
+    assert done.get("isError") is not True, done
+    assert done["archived"] == 1
+    assert not (settings.rag_db.parent / "index-dirty").exists()
+    destination = done["results"][0]["destination"]
+    assert set(_marker_paths(settings)) == {created["created"], destination}
+
+    walks = {"count": 0}
+    original_walk = indexer_module._walk
+
+    def counting_walk(root: Path) -> list[Path]:
+        walks["count"] += 1
+        return original_walk(root)
+
+    monkeypatch.setattr(indexer_module, "_walk", counting_walk)
+    found = dispatch("search", {"query": "uniqueivable"}, registry)
+    monkeypatch.undo()
+
+    assert walks["count"] == 0, "the post-archive search must not walk the vault"
+    assert found["index_note"] == "changed notes were re-indexed incrementally", found
+    assert found["hits"] == [], "the archived note must be retired from default scope"
+    assert _marker_paths(settings) == [], "the search must consume the markers"
+
+
+def test_restore_execute_keeps_the_full_rebuild_marker(tmp_path: Path) -> None:
+    """An executed restore moves files out of 98_Archive, but its result
+    payload names only the original paths — not the archive-side spellings.
+    The full timestamp marker is the honest choice there: the next search's
+    full rebuild also retires any archive rows the move emptied when archive
+    history had been indexed on demand earlier."""
+    registry, settings = build_registry(make_settings(tmp_path))
+    created = dispatch(
+        "note_create",
+        {"folder": "Web", "filename": "r.md", "content": "# R\n\nrestorable body"},
+        registry,
+    )
+    dispatch("index_rebuild", {}, registry)
+    read = dispatch("note_read", {"note": created["created"]}, registry)
+    done = dispatch(
+        "archive",
+        {"notes": [{"note": created["created"], "hash": read["hash"]}], "dry_run": False},
+        registry,
+    )
+    batch_id = done["manifest"]
+
+    restored = dispatch("restore", {"batch_id": batch_id, "dry_run": False}, registry)
+    assert restored.get("isError") is not True, restored
+    assert restored["restored"] == 1
+    assert (settings.rag_db.parent / "index-dirty").exists(), (
+        "an executed restore must schedule a full rebuild: the archive-side "
+        "spelling it emptied is not in the result payload"
+    )
+
+    found = dispatch("search", {"query": "restorable"}, registry)
+    assert [hit["note"] for hit in found["hits"]] == [created["created"]]
+    assert not (settings.rag_db.parent / "index-dirty").exists()

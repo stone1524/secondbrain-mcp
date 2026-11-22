@@ -202,6 +202,83 @@ def test_index_rebuild_lock_stale_seconds_rejects_non_numeric(
     assert "SB_INDEX_REBUILD_LOCK_STALE_SECONDS" in str(caught.value)
 
 
+def test_fastembed_embedder_does_not_load_the_model_at_init(monkeypatch) -> None:
+    """Constructing the backend for a known model must not import fastembed,
+    load the ONNX session, or run the dimension probe: booting the gateway
+    pays none of that until the first vector call. The dim comes from the
+    known-dims table (verified against fastembed's shipped catalog and the
+    production model cache: bge-small-zh-v1.5 probed dim = 512), and the
+    stored ModelInfo fingerprint must stay byte-identical to the eager path.
+    """
+    pytest.importorskip("fastembed")
+    import fastembed
+
+    import secondbrain_mcp.index.embed as embed_module
+
+    class _MustNotLoad:
+        def __init__(self, *args, **kwargs):
+            raise AssertionError(
+                "TextEmbedding must not be constructed at __init__ time"
+            )
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", _MustNotLoad)
+
+    embedder = embed_module.FastEmbedEmbedder(
+        "BAAI/bge-small-zh-v1.5", cache_dir="/models", batch_size=8, threads=2
+    )
+    assert embedder._model is None, "the ONNX session must not load at __init__"
+    assert embedder.info.dim == 512
+    assert embedder.info.prefix_scheme == "plain"
+    assert embedder._model is None, "known-model .info must not load the backend"
+
+
+def test_lazy_embedder_failure_surfaces_degraded_reason_on_search_and_status(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A model that cannot load must fail LAZILY: constructing the backend
+    succeeds (the eager constructor raised here), the first vector use fails
+    and sticks, and both search and index_status degrade to lexical with the
+    failure reason surfaced."""
+    pytest.importorskip("fastembed")
+    import fastembed
+
+    import secondbrain_mcp.adapters.mcp_stdio as stdio
+    import secondbrain_mcp.index.embed as embed_module
+
+    vault = tmp_path / "vault"
+    (vault / "00_Inbox/Web").mkdir(parents=True)
+    (vault / "00_Inbox/Web/note.md").write_text("# 笔记\n\n内容正文\n", encoding="utf-8")
+
+    class _BrokenBackend:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("offline cache miss")
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", _BrokenBackend)
+
+    direct = embed_module.FastEmbedEmbedder("BAAI/bge-small-zh-v1.5")
+    assert direct._model is None
+    assert direct.degraded_reason is None, "construction must not touch the model"
+
+    settings = Settings(
+        vault_root=vault.resolve(),
+        state_root=tmp_path / "state",
+        agent_label="t",
+        rag_db=tmp_path / "state" / "index.db",
+        audit_log=tmp_path / "state" / "logs" / "gateway-audit.jsonl",
+        lock_dir=tmp_path / "state" / "locks",
+        semantic_enabled=True,
+    )
+    tools, _ = stdio.build_registry(settings)
+
+    result = stdio.dispatch("search", {"query": "笔记"}, tools)
+    assert result["hits"], "must degrade to lexical hits"
+    assert result["diagnostics"]["semantic_enabled"] is False
+    assert "offline cache miss" in result["degraded_reason"]
+
+    status = stdio.dispatch("index_status", {}, tools)
+    assert "offline cache miss" in status["degraded_reason"]
+
+
 def test_degraded_embedder_is_visible_in_search_and_status(
     tmp_path: Path, monkeypatch
 ) -> None:

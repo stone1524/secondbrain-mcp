@@ -14,6 +14,7 @@ A swap must invalidate the index, so every vector carries a fingerprint.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -63,61 +64,135 @@ def _normalize(matrix):
     return matrix / norms
 
 
-class FastEmbedEmbedder:
-    """Offline embeddings via fastembed/ONNX.
+# Dimensions of the models the gateway can name without loading ONNX. The
+# table only decides whether construction may skip the model load — never
+# what gets stored: _ensure_model re-probes the real dim after the session
+# loads and refuses a mismatch, because a wrong entry here would change the
+# ModelInfo fingerprint and make Indexer._reconcile_model drop every stored
+# vector. Entries verified against fastembed 0.9.0's shipped catalog and the
+# production model cache (2026-11-22: bge-small-zh-v1.5 probed dim = 512).
+_KNOWN_MODEL_DIMS: dict[str, int] = {
+    "BAAI/bge-small-en": 384,
+    "BAAI/bge-small-en-v1.5": 384,
+    "BAAI/bge-small-zh-v1.5": 512,
+    "intfloat/multilingual-e5-large": 1024,
+}
 
-    Imported lazily: the core gateway must run with no embedding backend at all
-    (lexical-only mode), and CI must not require the model cache.
+
+class FastEmbedEmbedder:
+    """Offline embeddings via fastembed/ONNX, loaded lazily on first vector use.
+
+    Importing fastembed pulls onnxruntime (measured ~0.9 s), and the eager
+    constructor loaded the model and ran a dimension probe at gateway boot —
+    a cost every session paid even when it never ran a hybrid query. For a
+    known model, construction resolves ModelInfo from the dims table instead,
+    which keeps the fingerprint byte-identical to the eager path, and the
+    fastembed import, the ONNX session, and the probe all move to the first
+    encode call. A failed lazy load is sticky (``degraded_reason``): the
+    process keeps answering lexically instead of re-attempting a doomed load
+    on every rebuild. Missing fastembed still fails at construction, so the
+    stdio adapter's eager fallback and its degraded_reason keep working.
     """
 
-    def __init__(self, model_name: str, *, cache_dir: str | None = None, batch_size: int = 0):
-        try:
-            from fastembed import TextEmbedding
-        except ImportError as error:  # pragma: no cover - depends on optional extra
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        cache_dir: str | None = None,
+        batch_size: int = 0,
+        threads: int | None = 2,
+    ):
+        if importlib.util.find_spec("fastembed") is None:
             raise EmbedderUnavailable(
                 "fastembed is not installed; install the 'semantic' extra"
-            ) from error
-        options = {}
-        if cache_dir:
-            options["cache_dir"] = cache_dir
-        if batch_size:
-            options["batch_size"] = batch_size
-        try:
-            self._model = TextEmbedding(model_name=model_name, **options)
-        except Exception as error:  # pragma: no cover - model download/cache
-            raise EmbedderUnavailable(f"Could not load {model_name}: {error}") from error
+            )
         self._name = model_name
+        self._options: dict = {}
+        if cache_dir:
+            self._options["cache_dir"] = cache_dir
+        if batch_size:
+            self._options["batch_size"] = batch_size
+        # onnxruntime's intra-op pool defaults to every core; two threads keep
+        # an embedding pass bounded in memory without moving wall time much.
+        if threads:
+            self._options["threads"] = threads
         # e5-family models require the query:/passage: prefixes; bge models do not.
         self._prefixes = model_name.lower().startswith(("intfloat/", "e5"))
-        import numpy as np
-
-        sample = np.asarray(next(iter(self._model.embed(["dimension probe"]))))
-        self._info = ModelInfo(
-            name=model_name,
-            dim=int(sample.shape[0]),
-            revision="fastembed",
-            prefix_scheme="e5" if self._prefixes else "plain",
+        self._model = None
+        # Why the last lazy load failed, if it did. Sticky: once set, every
+        # later encode raises the same reason without retrying the load.
+        self.degraded_reason: str | None = None
+        known_dim = _KNOWN_MODEL_DIMS.get(model_name)
+        self._info: ModelInfo | None = (
+            ModelInfo(
+                name=model_name,
+                dim=known_dim,
+                revision="fastembed",
+                prefix_scheme="e5" if self._prefixes else "plain",
+            )
+            if known_dim is not None
+            else None
         )
+
+    def _ensure_model(self):
+        if self._model is not None:
+            return self._model
+        if self.degraded_reason is not None:
+            raise EmbedderUnavailable(self.degraded_reason)
+        try:
+            from fastembed import TextEmbedding
+
+            self._model = TextEmbedding(model_name=self._name, **self._options)
+            import numpy as np
+
+            sample = np.asarray(next(iter(self._model.embed(["dimension probe"]))))
+            dim = int(sample.shape[0])
+            if self._info is not None and self._info.dim != dim:
+                self.degraded_reason = (
+                    f"Could not load {self._name}: probed dim {dim} disagrees with"
+                    f" the known-dims table entry {self._info.dim}; refusing to"
+                    " build an index on a mis-declared dimension"
+                )
+                raise EmbedderUnavailable(self.degraded_reason)
+            self._info = ModelInfo(
+                name=self._name,
+                dim=dim,
+                revision="fastembed",
+                prefix_scheme="e5" if self._prefixes else "plain",
+            )
+        except EmbedderUnavailable:
+            raise
+        except Exception as error:  # model download/cache/load failures
+            self.degraded_reason = f"Could not load {self._name}: {error}"
+            raise EmbedderUnavailable(self.degraded_reason) from error
+        return self._model
 
     @property
     def info(self) -> ModelInfo:
+        if self._info is None:
+            # A model the dims table does not know can only be described by
+            # loading it — the pre-lazy constructor always paid this.
+            self._ensure_model()
+        assert self._info is not None
         return self._info
 
     def encode_passages(self, texts: Sequence[str]):
+        model = self._ensure_model()
         import numpy as np
 
         payload = [f"passage: {text}" for text in texts] if self._prefixes else list(texts)
         if not payload:
             return np.zeros((0, self.info.dim), dtype=np.float32)
-        return _normalize(np.asarray(list(self._model.embed(payload)), dtype=np.float32))
+        return _normalize(np.asarray(list(model.embed(payload)), dtype=np.float32))
 
     def encode_query(self, text: str):
+        model = self._ensure_model()
         import numpy as np
 
         payload = [f"query: {text}" if self._prefixes else text]
         # Callers multiply this against an (n_chunks, dim) matrix, so the query
         # must be 1-D; fastembed returns a (1, dim) batch even for one string.
-        return _normalize(np.asarray(list(self._model.embed(payload)), dtype=np.float32))[0]
+        return _normalize(np.asarray(list(model.embed(payload)), dtype=np.float32))[0]
 
 
 @dataclass(slots=True)

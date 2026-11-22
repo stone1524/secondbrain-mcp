@@ -327,18 +327,28 @@ class NoteService:
         needle = pattern.lower() if pattern else None
         req_tag = tag.lstrip("#").strip().lower() if tag and tag.strip() else None
         # Fast path: with a clean index the tags come from document_meta in one
-        # SQL read instead of one disk read per listed note.
+        # SQL read instead of one disk read per listed note. The folder scope
+        # pushes down into the query so a folder listing parses that subtree's
+        # tags, not the whole vault's.
         cached_tags = (
-            load_tags_map(self.rag_db) if (req_tag is not None or include_tags) else None
+            load_tags_map(self.rag_db, folder_prefix=folder)
+            if (req_tag is not None or include_tags)
+            else None
         )
         tag_counts: dict[str, int] = {}
         resolved_root = self.root.resolve()
         entries: list[dict] = []
         for directory, dirnames, filenames in os.walk(base):
+            # ".obsidian" holds editor config; "95_private" is the policy's
+            # private-zone literal (core/policy._RULES matches the name at any
+            # depth), so pruning the subtree at every level is zone-correct —
+            # the per-file read_allowed refusals below stay as defense in
+            # depth, but the walk no longer burns a from_disk call per
+            # private file.
             dirnames[:] = [
                 name
                 for name in dirnames
-                if name.lower() != ".obsidian"
+                if name.lower() not in (".obsidian", "95_private")
             ]
             for name in filenames:
                 if not name.lower().endswith(MARKDOWN_SUFFIX):
