@@ -2,6 +2,15 @@
 
 > 状态：**草稿**。本文件前半部（v0.2.0 部分）为历史核对记录；文末「v0.3 第二批」覆盖 2026-11-21 的 P0/P1 闭环改动。
 
+## v0.3.1（启动预热、空结果解释、列表性能、CLI 崩溃，2026-11-28）
+
+四项手术式改动，均为先 RED 后 GREEN；工具输入/输出契约（`contracts/responses.py` 字段集与枚举值）**零改动**。
+
+1. **嵌入模型线程安全加载 + 启动预热**：`FastEmbedEmbedder._ensure_model` 原先无锁，预热线程与首个查询（或并发查询）会各建一份 ONNX 会话——双倍峰值内存与加载时间。新增 `threading.Lock` + 双重检查：稳态路径仍无锁，首次加载恰好一次；`degraded_reason` 的粘性语义不变（失败不重试，重抛同一 `EmbedderUnavailable`）。新增 `FastEmbedEmbedder.prewarm() -> bool`（成功 True，失败 False 且置 `degraded_reason`，永不抛）。`mcp_stdio.main()` 在注册完工具后启动守护线程 `sb-embed-prewarm`，把 ONNX 加载从首个 hybrid 查询挪到协议启动期；开关 `SB_RAG_PREWARM`（默认 `1`，`core.config.Settings.prewarm`）。纯词法/已降级 embedder 没有可加载的模型，不启线程；线程体吞掉一切异常，启动既不被阻塞也不会被打断。`build_registry` 的 `(tools, settings)` 签名保持不变，embedder 由内部姊妹函数 `_build_registry` 带出。
+2. **结构化过滤查询的空结果解释**：`query=''` 加任意结构化过滤时根本不跑关键词/向量检索，`empty_reason.detail` 却仍说「No keyword matches. Semantic ranking is disabled...」，把调用者引向重写一个他从未写过的查询。现在如实说明「No notes matched the structured filters」并逐项列出生效的过滤条件（`tags=[...], status=...`），建议改为放宽/移除过滤、用 `note_list(include_tags=true)` 核对标签拼写、`include_archive=true` 搜归档；归档范围提示保留。`reason` 仍为 `no_match_in_scope`（枚举不变），关键词未命中的措辞不变。
+3. **`note_list` 列表性能**：4.8k 篇 Windows vault 上 `NotePath.from_disk` 对每个文件都 `Path(root).resolve()`，占 `note_list` 墙钟 70%。`core/policy.py` 新增模块级 `functools.lru_cache(maxsize=16)` 的 `_resolved_root()` 只缓存**根**的解析（仍不 import 包内任何东西）；**每文件 `resolve()` 保留**——那是 symlink/junction 逃逸防线，缓存它会让containment 取决于文件首次被看到的时间。`NoteService.list` 仍走 `NotePath.from_disk`（现有测试 monkeypatch 的正是该符号）。
+4. **CLI `tools` 命令崩溃**：`tool_manifest` 返回 JSON **list**，共享尾部却对它调用 `payload.get("isError")`，于是清单已经打到 stdout 之后抛 `AttributeError: 'list' object has no attribute 'get'`。改为非 dict 视为成功，退出码 0。
+
 ## v0.3 第二批（P0/P1 性能与提效闭环，2026-11-21）
 
 全部改动均先 RED 后 GREEN（新增 41 条测试），全量 `pytest -q` 398 passed / 2 skipped，`ruff` 零告警：

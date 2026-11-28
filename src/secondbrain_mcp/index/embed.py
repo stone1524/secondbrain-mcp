@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
@@ -119,6 +120,12 @@ class FastEmbedEmbedder:
         # e5-family models require the query:/passage: prefixes; bge models do not.
         self._prefixes = model_name.lower().startswith(("intfloat/", "e5"))
         self._model = None
+        # Guards the lazy load. The gateway is single-threaded per request, but
+        # the prewarm thread (adapters/mcp_stdio.py) and the first query can
+        # race for the same ONNX session: without the lock both callers
+        # construct one, doubling peak RSS and the load time. Double-checked
+        # in _ensure_model so the fast path stays lock-free once loaded.
+        self._model_lock = threading.Lock()
         # Why the last lazy load failed, if it did. Sticky: once set, every
         # later encode raises the same reason without retrying the load.
         self.degraded_reason: str | None = None
@@ -135,10 +142,24 @@ class FastEmbedEmbedder:
         )
 
     def _ensure_model(self):
+        # Fast path: no lock once the session exists, so steady-state queries
+        # pay nothing for the thread-safety the first load needs.
         if self._model is not None:
             return self._model
         if self.degraded_reason is not None:
             raise EmbedderUnavailable(self.degraded_reason)
+        with self._model_lock:
+            # Re-check under the lock: a concurrent caller (the prewarm thread
+            # or another encode) may have loaded it, or failed and made the
+            # failure sticky, while this caller was waiting.
+            if self._model is not None:
+                return self._model
+            if self.degraded_reason is not None:
+                raise EmbedderUnavailable(self.degraded_reason)
+            return self._load_model_locked()
+
+    def _load_model_locked(self) -> object:
+        """The single-load critical section. Caller holds ``_model_lock``."""
         try:
             from fastembed import TextEmbedding
 
@@ -153,6 +174,7 @@ class FastEmbedEmbedder:
                     f" the known-dims table entry {self._info.dim}; refusing to"
                     " build an index on a mis-declared dimension"
                 )
+                self._model = None
                 raise EmbedderUnavailable(self.degraded_reason)
             self._info = ModelInfo(
                 name=self._name,
@@ -166,6 +188,21 @@ class FastEmbedEmbedder:
             self.degraded_reason = f"Could not load {self._name}: {error}"
             raise EmbedderUnavailable(self.degraded_reason) from error
         return self._model
+
+    def prewarm(self) -> bool:
+        """Load the backend ahead of the first query; never raises.
+
+        Called from a daemon thread at gateway startup (adapters/mcp_stdio.py).
+        Returns True when the model is loaded (or was already), False when the
+        load failed — in which case ``degraded_reason`` is set and every later
+        encode raises the same sticky reason, so the prewarm failure is not
+        silent. Lexical-only embedders have no model to load and no prewarm.
+        """
+        try:
+            self._ensure_model()
+        except EmbedderUnavailable:
+            return False
+        return True
 
     @property
     def info(self) -> ModelInfo:

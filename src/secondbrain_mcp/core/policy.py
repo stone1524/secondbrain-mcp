@@ -17,6 +17,7 @@ import os
 import re
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 
@@ -186,6 +187,24 @@ def _has_unaddressable_segment(path: str) -> bool:
     )
 
 
+@lru_cache(maxsize=16)
+def _resolved_root(root: str) -> Path:
+    """Resolve a vault root, memoized by its string spelling.
+
+    ``NotePath.from_disk`` resolved the root for *every* discovered file. On a
+    4.8k-note Windows vault ``pathlib`` ``resolve()`` was 70% of ``note_list``'s
+    wall time, and all of it re-canonicalized the same unchanged root. The
+    cache is keyed on the caller's spelling and bounded (16 entries) so a
+    process that touches a handful of vaults caches all of them and one that
+    churns paths cannot grow it without limit.
+
+    Only the *root* is cached. The per-file ``resolve()`` in
+    ``from_resolved_root`` stays: it is the symlink/junction escape check, and
+    caching it would make containment depend on when a file was first seen.
+    """
+    return Path(root).resolve()
+
+
 @dataclass(frozen=True, slots=True)
 class NotePath:
     """A validated, vault-relative note location.
@@ -258,8 +277,14 @@ class NotePath:
 
     @classmethod
     def from_disk(cls, root: Path | str, file: Path | str) -> NotePath:
-        """Build from a path discovered on disk; already known to be inside."""
-        return cls.from_resolved_root(Path(root).resolve(), file)
+        """Build from a path discovered on disk; already known to be inside.
+
+        The root resolve is memoized (see ``_resolved_root``): a scan calls this
+        once per file with the same root, and re-canonicalizing an unchanged
+        root per file dominated ``note_list`` on a real vault. Containment is
+        unchanged — ``from_resolved_root`` still resolves the file itself.
+        """
+        return cls.from_resolved_root(_resolved_root(str(root)), file)
 
     @classmethod
     def from_resolved_root(cls, root_path: Path, file: Path | str) -> NotePath:

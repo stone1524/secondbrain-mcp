@@ -112,7 +112,10 @@ def main(argv: list[str] | None = None) -> int:
 
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     _ = settings
-    return 0 if not payload.get("isError") else 1
+    # `tools` prints the manifest, which is a JSON *list*, not a response
+    # payload: testing `payload.get("isError")` on it crashed with
+    # AttributeError after the manifest had already been printed.
+    return 1 if isinstance(payload, dict) and payload.get("isError") else 0
 
 
 if __name__ == "__main__":  # pragma: no cover

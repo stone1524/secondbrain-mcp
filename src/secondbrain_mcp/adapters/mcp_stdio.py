@@ -27,6 +27,7 @@ from __future__ import annotations
 import inspect
 import json
 import sys
+import threading
 from typing import Annotated, Any
 
 from mcp_types import CallToolResult, TextContent
@@ -44,6 +45,19 @@ from ..tools.registry import ToolSpec, build_tools, validate_arguments
 
 
 def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec], Settings]:
+    tools, settings, _ = _build_registry(settings)
+    return tools, settings
+
+
+def _build_registry(
+    settings: Settings | None = None,
+) -> tuple[dict[str, ToolSpec], Settings, Any]:
+    """build_registry() plus the embedder it built.
+
+    The startup prewarm thread needs the embedder instance, and several tests
+    and the CLI pin build_registry's two-tuple signature, so the extra value
+    travels on this internal sibling instead of widening the public one.
+    """
     settings = settings or load_settings()
     settings.state_root.mkdir(parents=True, exist_ok=True)
     audit = AuditLog(settings.audit_log, agent_label=settings.agent_label)
@@ -110,7 +124,39 @@ def build_registry(settings: Settings | None = None) -> tuple[dict[str, ToolSpec
             degraded_reason=degraded_reason,
         ),
         settings,
+        embedder,
     )
+
+
+def start_prewarm(embedder: Any, settings: Settings) -> threading.Thread | None:
+    """Load the embedding backend on a daemon thread; never block or raise.
+
+    Returns the started thread, or None when there is nothing to warm: prewarm
+    is off (SB_RAG_PREWARM=0), or the embedder has no ``prewarm`` — a
+    LexicalOnlyEmbedder (pure-lexical mode, or a startup that already degraded
+    to lexical) has no ONNX session to load, so a thread for it would be a
+    no-op pretending to be work.
+    """
+    if not settings.prewarm:
+        return None
+    prewarm = getattr(embedder, "prewarm", None)
+    if not callable(prewarm):
+        return None
+    # The thread body must swallow everything: a crash here would surface as an
+    # unhandled exception in a thread nobody joins, and startup must never be
+    # blocked on, or taken down by, an optional optimization. prewarm() itself
+    # already returns False for a load failure; anything reaching this handler
+    # is unexpected, so it goes to stderr (the protocol owns stdout) instead of
+    # disappearing.
+    def _warm() -> None:
+        try:
+            prewarm()
+        except Exception as error:  # noqa: BLE001 - prewarm is best-effort by contract
+            print(f"Embedding prewarm failed: {error}", file=sys.stderr)
+
+    thread = threading.Thread(target=_warm, daemon=True, name="sb-embed-prewarm")
+    thread.start()
+    return thread
 
 
 def _error_payload(error: GatewayError) -> dict:
@@ -149,7 +195,7 @@ def main() -> None:  # pragma: no cover - exercised by e2e tests in a subprocess
     from mcp.server.mcpserver import MCPServer
 
     try:
-        tools, settings = build_registry()
+        tools, settings, embedder = _build_registry()
     except ConfigError as error:
         # An uncaught ConfigError died with a raw traceback *before* the
         # protocol started, so the MCP client only ever saw a closed stream
@@ -168,7 +214,12 @@ def main() -> None:  # pragma: no cover - exercised by e2e tests in a subprocess
     for name, spec in tools.items():
         _register(server, name, spec)
 
-    _ = settings
+    # The ONNX session load (~seconds on a cold cache) otherwise lands inside
+    # the first hybrid query, after the client has already timed out waiting
+    # for it. A daemon thread warms it while the protocol starts; daemon so a
+    # client that never queries does not keep the process alive at shutdown.
+    start_prewarm(embedder, settings)
+
     server.run()
 
 

@@ -86,6 +86,7 @@ secondbrain-mcp          # 不设 SB_VAULT_ROOT 时默认服务仓库内 demo-va
 | `SB_RAG_MODEL` | `BAAI/bge-small-zh-v1.5` | 嵌入模型 |
 | `SB_RAG_MODEL_CACHE` | 无 | 模型缓存目录（离线场景必填，直通 fastembed） |
 | `SB_RAG_EMBED_BATCH` | `0`（后端默认） | 嵌入批大小，直通 fastembed |
+| `SB_RAG_PREWARM` | `1` | 启动时用后台守护线程预加载嵌入模型，首个 hybrid 查询不再承担 ONNX 会话加载；设 `0` 关闭（纯词法/已降级时不启动线程） |
 | `SB_SEMANTIC_FLOOR` | `0.55` | 语义命中相似度下限（查询与笔记同语言时） |
 | `SB_SEMANTIC_FLOOR_CROSS` | `0.42` | 跨中英语言对的语义命中下限（zh 调优模型跨语言余弦偏低，按语言对单独校准） |
 | `SB_SEMANTIC_MIN_TOKENS` | `20` | 语义命中最小 token 数，按整篇笔记计量（命中分块或全篇分块合计过线均可） |

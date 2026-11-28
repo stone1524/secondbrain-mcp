@@ -660,7 +660,11 @@ def build_tools(
             fields["index_note"] = note
         if not hits:
             fields["empty_reason"] = _empty_reason(
-                diagnostics, prefixes, include_archive
+                diagnostics,
+                prefixes,
+                include_archive,
+                filters=filters,
+                query=query,
             )
         return SearchResponse(**fields).model_dump(exclude_unset=True)
 
@@ -1254,8 +1258,42 @@ def _check_value(tool: str, path: str, value: object, schema: dict, problems: li
             problems.append(f"{tool}.{path} must be <= {maximum}")
 
 
-def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool) -> EmptyReason:
-    if not diagnostics.semantic_enabled:
+def _describe_filters(filters: dict) -> str:
+    """Render the applied structured filters as ``key=value`` pairs."""
+    parts = []
+    for key, value in filters.items():
+        if isinstance(value, (list, tuple)):
+            rendered = "[" + ", ".join(str(item) for item in value) + "]"
+        else:
+            rendered = str(value)
+        parts.append(f"{key}={rendered}")
+    return ", ".join(parts)
+
+
+def _empty_reason(
+    diagnostics,
+    prefixes: tuple[str, ...],
+    include_archive: bool,
+    filters: dict | None = None,
+    query: str = "",
+) -> EmptyReason:
+    """Explain an empty result set in the vocabulary of what was actually asked.
+
+    A filter-only query (``query=''`` plus any structured filter) runs no
+    keyword or vector search at all, so the generic "no keyword or semantic
+    matches" text was describing a search that never happened. It sent the
+    caller off to reword a query they never wrote instead of loosening a
+    filter that cannot match.
+    """
+    structured_only = not query.strip() and bool(filters)
+    if structured_only:
+        plain = (
+            "No notes matched the structured filters: "
+            f"{_describe_filters(filters or {})}."
+        )
+        if not diagnostics.semantic_enabled:
+            plain += " No keyword search ran either: the query text is empty."
+    elif not diagnostics.semantic_enabled:
         plain = (
             "No keyword matches. Semantic ranking is disabled, so only literal token "
             "overlap can match."
@@ -1267,15 +1305,23 @@ def _empty_reason(diagnostics, prefixes: tuple[str, ...], include_archive: bool)
             " Archived history (98_Archive) was outside the scope of this query; "
             "pass include_archive=true to search it."
         )
+    if structured_only:
+        suggestions = [
+            "Loosen or remove one of the filters",
+            "Check the tag spelling with note_list(include_tags=true)",
+            "Pass include_archive=true to search archived history",
+        ]
+    else:
+        suggestions = [
+            "Broaden the query wording",
+            "Pass include_archive=true to search archived history",
+            "Check index_status() if the note was created very recently",
+        ]
     return EmptyReason(
         reason="no_match_in_scope",
         detail=plain,
         scope=VaultScope(prefixes=list(prefixes), include_archive=include_archive),
-        suggestions=[
-            "Broaden the query wording",
-            "Pass include_archive=true to search archived history",
-            "Check index_status() if the note was created very recently",
-        ],
+        suggestions=suggestions,
     )
 
 

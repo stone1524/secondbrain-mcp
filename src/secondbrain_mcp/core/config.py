@@ -86,6 +86,11 @@ class Settings:
     embed_model: str = "BAAI/bge-small-zh-v1.5"
     embed_batch: int = 0
     model_cache: str | None = None
+    # Load the embedding backend on a daemon thread at gateway startup instead
+    # of paying the ONNX session load inside the first hybrid query. Costs a
+    # background thread and peak RSS for a session that may never search
+    # semantically, so it stays switchable off (SB_RAG_PREWARM=0).
+    prewarm: bool = True
     # True when the resolved root is the bundled synthetic demo vault (the
     # silent fallback when SB_VAULT_ROOT is unset). Answer payloads carry this
     # marker so a misconfigured client can see it is being served synthetic
@@ -179,6 +184,7 @@ def load_settings(
         embed_model=os.environ.get("SB_RAG_MODEL", "BAAI/bge-small-zh-v1.5"),
         embed_batch=_env_int("SB_RAG_EMBED_BATCH", 0),
         model_cache=os.environ.get("SB_RAG_MODEL_CACHE") or None,
+        prewarm=_env_bool("SB_RAG_PREWARM", True),
         rrf_k=_env_int("SB_RRF_K", 60, minimum=1),
         rrf_depth=_env_int("SB_RRF_DEPTH", 50, minimum=1),
         semantic_floor=_env_float("SB_SEMANTIC_FLOOR", 0.55),
