@@ -35,7 +35,7 @@ core/       policy.py, locking.py, atomic.py, audit.py, errors.py, config.py
 - **Prod venv**: `E:/Obsidian-AI-Hub/Runtime/venvs/rag/Scripts/python.exe` (Non-editable wheel copy).
 - **Sync Prod Command** (run after `packaging/smoke.py` builds `dist/*.whl`):
   ```bash
-  uv pip install --python "E:/Obsidian-AI-Hub/Runtime/venvs/rag/Scripts/python.exe" --reinstall --no-deps dist/secondbrain_mcp-0.2.0-py3-none-any.whl
+  uv pip install --python "E:/Obsidian-AI-Hub/Runtime/venvs/rag/Scripts/python.exe" --reinstall --no-deps dist/secondbrain_mcp-0.3.1-py3-none-any.whl
   ```
 
 ## 4. A0 Release Gate Sequence (All Must Exit 0 Before Completion Claim)
