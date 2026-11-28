@@ -2,7 +2,7 @@
 
 > Local-first personal knowledge base as MCP: Markdown vault + hybrid RAG retrieval + a safety-first gateway with hash locks, audit trail, privacy zones and rollback — so that AI agents can *use* your knowledge base without being able to wreck it.
 
-> 状态：✅ **v0.2** —— 14 个工具 · 单元+e2e 门禁全绿（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
+> 状态：✅ **v0.3.1** —— 14 个工具 · 单元+对抗+e2e 门禁全绿（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
 
 ## 为什么做这个
 
@@ -114,11 +114,11 @@ python -m secondbrain_mcp.eval.run --cases eval/cases-dev.json --semantic
 
 本仓库以「AI agent 结对 + 人工把关」的方式开发：agent 负责起草与重构，人负责审查与取舍，所有提交前必须通过同一组门禁——
 
-- `pytest -q`：357 条用例（单元 + 对抗 + MCP stdio 端到端），本地实跑通过才允许提交
+- `pytest -q`：427 passed, 3 skipped（单元 + 对抗 + MCP stdio 端到端；从 v0.2 最初 357 条 → 410 条持续迭代至 427 条，含 0 字节空笔记收敛 `test_empty_note_converges_after_first_index` 等回归用例），本地实跑通过才允许提交
 - `ruff` 静态检查
 - GitHub Actions：双平台 × 双版本矩阵，main 分支保留全矩阵通过记录（2026.10.20 Run 5 可查）
 
-38 次提交均由本人逐个确认——AI 提升的是速度，边界与取舍仍由人决定。这也是本项目主题（让 AI 安全地参与真实工作）在开发过程本身上的实践。
+历次提交均由本人逐个确认——AI 提升的是速度，边界与取舍仍由人决定。这也是本项目主题（让 AI 安全地参与真实工作）在开发过程本身上的实践。
 
 ## License
 
