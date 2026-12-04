@@ -24,6 +24,7 @@ below schema enums the wire already enforces.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -277,6 +278,10 @@ def test_d_stem_253_to_254_collision_never_reaches_a_raw_os_error(
     assert second["error"]["code"] == "INVALID_ARGUMENTS", second
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="POSIX ext4 NAME_MAX is 255 UTF-8 bytes; 126 astral chars (507 bytes) cannot materialize",
+)
 def test_d_astral_stem_collision_dedups_by_pre_shrinking_too(tmp_path: Path) -> None:
     """126 astral characters are 252 UTF-16 units: inside the same trigger
     window, and the shrink must cut on character boundaries (a lone surrogate
@@ -317,6 +322,28 @@ def test_d_overlong_component_message_counts_utf16_units_not_characters(
     assert payload["error"]["code"] == "INVALID_ARGUMENTS", payload
     assert "UTF-16 units" in payload["error"]["message"], payload
     assert "characters" not in payload["error"]["message"], payload
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["00_Inbox/a.md:ads", "00_Inbox/CON.md", "00_Inbox/NUL.md", "00_Inbox/com1.md"],
+)
+def test_ntfs_ads_and_reserved_device_names_refused(tmp_path: Path, bad_path: str) -> None:
+    registry, _ = build_registry(make_settings(tmp_path))
+    res = dispatch("note_read", {"note": bad_path}, registry)
+    assert res.get("isError") is True
+    assert res["error"]["code"] == "PATH_DENIED"
+
+
+def test_apply_frontmatter_strips_orphaned_block_sequence_items() -> None:
+    from secondbrain_mcp.services.notes import apply_frontmatter
+
+    before = "---\ntitle: Demo\ntags:\n  - old1\n  - old2\nstatus: active\n---\n\nBody\n"
+    after = apply_frontmatter(before, {"tags": ["new1"]})
+    assert "  - old1" not in after
+    assert "  - old2" not in after
+    assert 'tags: ["new1"]' in after
+    assert "status: active" in after
 
 
 # ---------- (e) service paths the suite never executed (coverage anchors) ----------

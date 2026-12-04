@@ -1095,7 +1095,12 @@ def apply_frontmatter(content: str, fields: dict) -> str:
     front = content[:end]
     for key, value in fields.items():
         line = f"{key}: {yaml_scalar(value)}"
-        pattern = re.compile(rf"^{re.escape(key)}:[^\n]*$", re.MULTILINE)
+        # Strip any indented YAML block-sequence items (`  - item`) under the
+        # replaced key so updating a block list never leaves orphaned list lines.
+        pattern = re.compile(
+            rf"^{re.escape(key)}:[^\n]*(?:\n[ \t]+-[^\n]*)*",
+            re.MULTILINE,
+        )
         # Function-form replacement: the value is caller-controlled text, and a
         # string replacement template would interpret backslashes in it
         # (`research\crypto` crashed with re.error; `a\1` wrote control

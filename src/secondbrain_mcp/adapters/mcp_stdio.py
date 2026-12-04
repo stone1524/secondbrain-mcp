@@ -273,6 +273,12 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
     handler.__doc__ = spec.description
     handler.__signature__ = signature  # type: ignore[attr-defined]
     server.tool(name=name, description=spec.description)(handler)
+    # Preserve the rich declared input_schema (enums, nested items, parameter
+    # descriptions) instead of the bare Python-type schema synthesized by the SDK.
+    tool_manager = getattr(server, "_tool_manager", None)
+    registered = getattr(tool_manager, "_tools", {}).get(name) if tool_manager is not None else None
+    if registered is not None and hasattr(registered, "parameters"):
+        registered.parameters = spec.input_schema
     return {"name": name, "description": spec.description, "inputSchema": spec.input_schema}
 
 

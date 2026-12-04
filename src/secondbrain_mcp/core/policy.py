@@ -161,6 +161,31 @@ def scope_prefixes_allows(rel: str, prefixes: list[str]) -> bool:
     return False
 
 
+_WIN32_RESERVED_NAMES = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _has_ntfs_hazard_segment(path: str) -> bool:
+    """Reject NTFS Alternate Data Streams (colon in segment) and Win32 reserved device names."""
+    for segment in path.split("/"):
+        if not segment or segment in (".", ".."):
+            continue
+        if ":" in segment:
+            return True
+        stem = segment.split(".", 1)[0].rstrip(" ").lower()
+        if stem in _WIN32_RESERVED_NAMES:
+            return True
+    return False
+
+
 def _has_unaddressable_segment(path: str) -> bool:
     """Whether any ``/``-separated segment ends in dots or spaces.
 
@@ -235,6 +260,10 @@ class NotePath:
             raise VaultPathError(
                 "Path segments ending in dots or spaces are not addressable"
             )
+        if _has_ntfs_hazard_segment(raw.replace("\\", "/")):
+            raise VaultPathError(
+                "Path contains NTFS alternate data stream syntax or reserved Win32 device name"
+            )
 
         root_path = Path(root).resolve()
         candidate = (root_path / raw).resolve()
@@ -254,6 +283,10 @@ class NotePath:
         if _has_unaddressable_segment(rel):
             raise VaultPathError(
                 "Path segments ending in dots or spaces are not addressable"
+            )
+        if _has_ntfs_hazard_segment(rel):
+            raise VaultPathError(
+                "Path contains NTFS alternate data stream syntax or reserved Win32 device name"
             )
         return cls(root=root_path, rel=rel, key=cls.fold(rel), absolute=candidate)
 
@@ -319,6 +352,8 @@ class NotePath:
         # Same Win32 trailing-dot/space hazard as NotePath.parse — see
         # _has_unaddressable_segment for why both sides must refuse it.
         if _has_unaddressable_segment(normalized):
+            return False
+        if _has_ntfs_hazard_segment(normalized):
             return False
         # Pure-dot segments pass that guard by design; "." folds to an empty
         # parts tuple and names the vault root, which is still not a note.

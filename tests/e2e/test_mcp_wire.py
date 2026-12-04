@@ -144,6 +144,13 @@ def test_tool_listing_declares_real_arguments(client) -> None:
     assert "expected_hash" in tools["note_append"]["inputSchema"]["properties"]
     assert "operation" in tools["note_patch"]["inputSchema"]["properties"]
     assert tools["note_patch"]["inputSchema"]["required"]
+    # Verify rich declared schema metadata (enums, nested items) survives the wire.
+    assert tools["search"]["inputSchema"]["properties"]["content_mode"]["enum"] == [
+        "excerpt",
+        "matched_sections",
+        "full",
+    ]
+    assert tools["note_patch"]["inputSchema"]["properties"]["operations"]["items"]["type"] == "object"
     # The old surface is gone rather than aliased.
     assert "rag_search" not in tools and "search_notes" not in tools
 
