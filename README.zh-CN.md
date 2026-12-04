@@ -17,6 +17,9 @@
 
 ---
 
+> [!IMPORTANT]
+> **新一代继任项目已发布（`stone1524/memory`）**：如果你追求**极致 AI 效率**、彻底告别 Markdown 文件系统同步税，欢迎迁移至全新跨平台 Rust 单二进制记忆内核 **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)**（`<3ms` 本地热守护进程、4 个深模块原语立省 86% 工具定义 Token、支持 MCP stdio/Streamable HTTP/OpenAPI/CLI 全生态接入与 `zstd + ChaCha20-Poly1305` 端到端加密快照；执行 `memory import-vault <你的库>` 即可一键净身迁移活跃笔记并硬性跳过 `95_Private`）。本 Python 仓库转入维护模式，继续服务需要双向手改 Obsidian `.md` 文件的用户。
+
 > 大多数 Obsidian / 文件系统 MCP 只能「只读」，或者直接把 `write_file` / `delete` 裸露给大模型——既容易静默覆盖破坏笔记，又在每次调用时把整篇全文和缩进 JSON 灌进上下文狂烧 Token。
 >
 > **`secondbrain-mcp`** 是一个从真实生产环境打磨出来的单核心 Python MCP 网关，专为 Claude Code、Cursor、Codex、Antigravity、ZCode 等 AI 客户端打造：**零外部服务、零云端锁定，让 AI 既敢写又写不坏，且极致省 Token。**

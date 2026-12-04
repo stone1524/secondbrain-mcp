@@ -17,6 +17,9 @@
 
 ---
 
+> [!IMPORTANT]
+> **Successor Project Available (`stone1524/memory`)**: If you want **pure AI-efficiency** with zero Markdown/filesystem sync overhead, `<3ms` warm Rust IPC daemon, `-86%` MCP schema token cost (4 deep primitives), universal MCP stdio/Streamable HTTP/OpenAPI/CLI interfaces, and E2E encrypted snapshots, migrate to our next-generation Rust kernel: **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)** (`memory import-vault <your-vault>` cleanly migrates active notes while hard-skipping `95_Private`). This Python repository remains available in maintenance mode for users who require live Obsidian Markdown files as source of truth.
+
 > Most Obsidian / filesystem MCP servers let agents **read** notes, or hand them raw `write_file` / `delete` tools that can silently corrupt your vault while burning thousands of tokens per call.
 >
 > **`secondbrain-mcp`** is a single-core, local-first Python MCP gateway built specifically so AI agents (Claude Code, Cursor, Codex, Antigravity, ZCode, Claude Desktop) can **safely read, search, maintain, and evolve** a real knowledge base — with zero external servers and zero cloud lock-in.
