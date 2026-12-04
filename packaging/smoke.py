@@ -57,7 +57,7 @@ VENV_TIMEOUT = 45.0
 INSTALL_TIMEOUT = 100.0
 IMPORT_TIMEOUT = 30.0
 SERVER_TIMEOUT = 30.0
-EXPECTED_TOOL_COUNT = 14
+EXPECTED_TOOL_COUNT = 15
 # Read-only tools/call probe target inside the demo-vault copy.
 SMOKE_NOTE = "10_Notes/watering-schedule.md"
 

@@ -139,7 +139,7 @@ def test_tool_listing_declares_real_arguments(client) -> None:
     instance, _ = client
     response = instance.request("tools/list")
     tools = {tool["name"]: tool for tool in response["result"]["tools"]}
-    assert len(tools) == 14
+    assert len(tools) == 15
     assert "note" in tools["note_read"]["inputSchema"]["properties"]
     assert "expected_hash" in tools["note_append"]["inputSchema"]["properties"]
     assert "operation" in tools["note_patch"]["inputSchema"]["properties"]
@@ -192,7 +192,7 @@ def test_read_returns_a_usable_hash_and_trust_marker(client) -> None:
     instance, _ = client
     result = instance.call("note_read", {"note": "40_Persona/Preferences/monthly-review.md"})
     assert result.get("isError") is not True, result
-    assert len(result["hash"]) == 64
+    assert len(result["hash"]) == 16
     assert result["trust"] == "untrusted_note"
     assert "每月复盘" in result["content"]
 
@@ -237,7 +237,7 @@ def test_search_and_empty_reason_over_the_wire(client) -> None:
     found = instance.call("search", {"query": "每月 复盘"})
     assert found.get("isError") is not True, found
     assert found["hits"]
-    assert found["hits"][0]["trust"] == "untrusted_note"
+    assert found["trust"] == "untrusted_note"
 
     missing = instance.call("search", {"query": "zzzqqqxxx"})
     assert missing["hits"] == []
@@ -257,7 +257,7 @@ def test_output_schema_published_for_every_tool(client) -> None:
     instance, _ = client
     response = instance.request("tools/list")
     tools = response["result"]["tools"]
-    assert len(tools) == 14
+    assert len(tools) == 15
     for tool in tools:
         schema = tool.get("outputSchema")
         assert isinstance(schema, dict) and schema.get("type") == "object", (
@@ -275,8 +275,9 @@ def test_output_schema_published_for_every_tool(client) -> None:
     # vault_root (unset when no root is configured) stays optional.
     search_schema = next(t for t in tools if t["name"] == "search")["outputSchema"]
     required = search_schema.get("required", [])
-    assert "is_demo_vault" in required, required
+    assert "hits" in required, required
     assert "vault_root" not in required, required
+    assert "is_demo_vault" in search_schema["properties"]
 
 
 def test_wire_json_is_compact_and_structured(client) -> None:

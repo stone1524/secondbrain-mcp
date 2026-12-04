@@ -232,6 +232,7 @@ class Query:
     limit: int = 8
     mode: str = "hybrid"  # hybrid | lexical
     filters: dict | None = None
+    include_superseded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +307,7 @@ class Searcher:
         self._stats_cache: dict = {
             "key": None,
             "document_count": 1,
+            "all_doc_count": 1,
             "average_body": 1.0,
             "note_bodies": None,
             "note_tokens": None,
@@ -328,6 +330,10 @@ class Searcher:
             "stem": {},
             "body": {},
         }
+        self._superseded_cache: dict = {
+            "key": None,
+            "map": {},
+        }
 
     # ---------- public ----------
 
@@ -347,6 +353,9 @@ class Searcher:
                     gates_applied=(),
                 )
             note_bodies = self._note_bodies(connection, generation)
+            wants_archive = archive_scope_requested(
+                list(query.prefixes), include_archive=query.include_archive
+            )
             lexical = self._lexical(
                 connection,
                 query.text,
@@ -354,6 +363,7 @@ class Searcher:
                 scope,
                 note_bodies=note_bodies,
                 generation=generation,
+                wants_archive=wants_archive,
             )
             semantic_enabled = query.mode == "hybrid" and not isinstance(
                 self.embedder, LexicalOnlyEmbedder
@@ -447,6 +457,7 @@ class Searcher:
         *,
         note_bodies: dict[str, int],
         generation: int = 0,
+        wants_archive: bool = False,
     ) -> list[dict]:
         placeholders = ",".join("?" for _ in tokens)
         # Two bounded fetches instead of a per-posting three-table join.
@@ -515,22 +526,23 @@ class Searcher:
         # of the index alone — see _corpus_stats for the index-state-keyed
         # cache that keeps them off the per-query SQL path. search() primed the
         # cache via _note_bodies before this call, so this is normally a hit.
-        document_count, average_body, _note_bodies_map, _note_tokens_map = (
+        default_doc_count, average_body, _note_bodies_map, _note_tokens_map = (
             self._corpus_stats(connection, generation)
         )
-        # df is the number of distinct *documents* containing the term, not the
-        # number of posting rows. A note split into k matching chunks inflated df
-        # by k; once df exceeded N the Robertson-Sparck Jones idf went negative and
-        # the most-relevant multi-chunk note sank below single-chunk noise.
-        # The distinct (term, path) pairs are derivable from the two fetches
-        # above — this used to be a second ``SELECT DISTINCT p.term, c.path``
-        # over a three-table join — with chunk_by_id membership applying the
-        # active filter, because chunk → path is a function.
+        document_count = (
+            self._stats_cache.get("all_doc_count", default_doc_count)
+            if wants_archive
+            else default_doc_count
+        )
+        verdicts: dict[str, bool] = {}
         documents_by_term: dict[str, set[str]] = {}
         for row in ordered_postings:
-            documents_by_term.setdefault(row["term"], set()).add(
-                chunk_by_id[row["chunk_id"]]["path"]
-            )
+            note = chunk_by_id[row["chunk_id"]]["path"]
+            if note not in verdicts:
+                verdicts[note] = allowed(note)
+            if not verdicts[note]:
+                continue
+            documents_by_term.setdefault(row["term"], set()).add(note)
         document_frequency = {
             term: len(paths) for term, paths in documents_by_term.items()
         }
@@ -575,7 +587,6 @@ class Searcher:
         # hundred distinct notes. It is pure in the note path (``prefixes`` and
         # ``include_archive`` are fixed for this call), so one verdict per note
         # is enough.
-        verdicts: dict[str, bool] = {}
         best: dict[str, dict] = {}
         # The identity fields below are properties of the *index*, not of
         # this query, yet each was recomputed for every candidate note on every
@@ -722,39 +733,59 @@ class Searcher:
                     stats["note_bodies"],
                     stats["note_tokens"],
                 )
-        document_count = int(
-            connection.execute(
-                "SELECT COUNT(DISTINCT c.path) AS n FROM chunks c"
-                " JOIN documents d ON d.path = c.path AND d.active = 1"
-                " WHERE c.active = 1"
-            ).fetchone()["n"]
-        ) or 1
-        prose_row = connection.execute(
-            "SELECT COUNT(body_chars) AS n, SUM(body_chars) AS total"
-            " FROM chunks WHERE active = 1 AND body_chars > 0"
-        ).fetchone()
-        average_body = max(
-            1.0,
-            int(prose_row["total"] or 0) / max(int(prose_row["n"] or 0), 1),
-        )
         per_note = {
-            row["path"]: (int(row["body"]), int(row["tokens"]))
+            row["path"]: (
+                int(row["body"] or 0),
+                int(row["tokens"] or 0),
+                int(row["nonzero_chunks"] or 0),
+            )
             for row in connection.execute(
-                "SELECT path, SUM(body_chars) AS body, SUM(token_count) AS tokens"
+                "SELECT path, SUM(body_chars) AS body, SUM(token_count) AS tokens,"
+                " SUM(CASE WHEN body_chars > 0 THEN 1 ELSE 0 END) AS nonzero_chunks"
                 " FROM chunks WHERE active = 1 GROUP BY path"
             ).fetchall()
         }
-        note_bodies = {path: body for path, (body, _tokens) in per_note.items()}
-        note_tokens = {path: tokens for path, (_body, tokens) in per_note.items()}
+        all_doc_count = len(per_note) or 1
+        default_doc_count = (
+            sum(1 for path in per_note if zone_of(path) is not Zone.ARCHIVE) or 1
+        )
+        # Exclude FileIndex stubs (LEXICAL_ONLY) and archived history from prose
+        # length normalization so hundreds of 50-char stubs cannot crush
+        # average_body and over-penalize real prose notes in BM25.
+        prose_chars = 0
+        prose_chunks = 0
+        non_archive_chars = 0
+        non_archive_chunks = 0
+        all_chars = 0
+        all_chunks = 0
+        for path, (body, _tokens, nonzero) in per_note.items():
+            zone = zone_of(path)
+            all_chars += body
+            all_chunks += nonzero
+            if zone is not Zone.ARCHIVE:
+                non_archive_chars += body
+                non_archive_chunks += nonzero
+                if zone is not Zone.LEXICAL_ONLY and body >= self.stub_body_chars:
+                    prose_chars += body
+                    prose_chunks += nonzero
+        if prose_chunks > 0:
+            average_body = max(1.0, prose_chars / prose_chunks)
+        elif non_archive_chunks > 0:
+            average_body = max(1.0, non_archive_chars / non_archive_chunks)
+        else:
+            average_body = max(1.0, all_chars / max(all_chunks, 1))
+        note_bodies = {path: body for path, (body, _tokens, _nz) in per_note.items()}
+        note_tokens = {path: tokens for path, (_body, tokens, _nz) in per_note.items()}
         if generation is not None:
             self._stats_cache = {
                 "key": key,
-                "document_count": document_count,
+                "document_count": default_doc_count,
+                "all_doc_count": all_doc_count,
                 "average_body": average_body,
                 "note_bodies": note_bodies,
                 "note_tokens": note_tokens,
             }
-        return document_count, average_body, note_bodies, note_tokens
+        return default_doc_count, average_body, note_bodies, note_tokens
 
     def _note_bodies(
         self, connection: sqlite3.Connection, generation: int | None = None
@@ -807,6 +838,25 @@ class Searcher:
         while every one of its chunks is under the bar. Rides the same cached
         snapshot as the body sizes — no extra scan."""
         return self._corpus_stats(connection, generation)[3]
+
+    def _superseded_map(
+        self, connection: sqlite3.Connection, generation: int
+    ) -> dict[str, list[str]]:
+        from .graph import load_superseded_map
+
+        key = (
+            connection.execute("PRAGMA schema_version").fetchone()[0],
+            generation,
+        )
+        if self._superseded_cache.get("key") != key:
+            self._superseded_cache = {
+                "key": key,
+                "map": load_superseded_map(connection),
+            }
+        return self._superseded_cache["map"]
+
+    def cached_superseded_map(self) -> dict[str, list[str]]:
+        return dict(self._superseded_cache.get("map") or {})
 
     def _generation(self, connection: sqlite3.Connection) -> int:
         row = connection.execute(
@@ -1376,14 +1426,27 @@ def _prepare_scope_and_filter_only(
 ) -> tuple[callable, list[Hit]]:
     from .graph import filter_metadata_rows, filter_only_entries
 
+    raw_scope = searcher._scope(query)
+    requested_status = str((query.filters or {}).get("status") or "").strip().lower()
+    superseded_map = searcher._superseded_map(connection, generation)
+    filter_superseded = (
+        not query.include_superseded
+        and requested_status not in ("superseded", "expired")
+        and bool(superseded_map)
+    )
+
+    def base_scope(note: str) -> bool:
+        if filter_superseded and note in superseded_map:
+            return False
+        return raw_scope(note)
+
     if not query.filters:
-        return searcher._scope(query), []
+        return base_scope, []
     matched = filter_metadata_rows(
         searcher._meta_rows(connection, generation), **query.filters
     )
     if matched is None:
-        return searcher._scope(query), []
-    base_scope = searcher._scope(query)
+        return base_scope, []
 
     def filtered_scope(note: str) -> bool:
         return note in matched and base_scope(note)

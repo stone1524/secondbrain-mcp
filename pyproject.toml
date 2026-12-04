@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "secondbrain-mcp"
-version = "0.3.1"
+version = "0.4.0"
 description = "Local-first Markdown knowledge base with a safety-first MCP gateway: hash-locked writes, no-delete archiving, privacy zones, hybrid retrieval."
 readme = "README.md"
 license = { file = "LICENSE" }

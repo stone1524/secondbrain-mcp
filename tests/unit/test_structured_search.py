@@ -109,13 +109,21 @@ def test_search_include_content_enables_one_step_evidence_and_write(tools) -> No
         registry,
     )
     SearchResponse.model_validate(res)
-    assert res["requires_note_read_for_full_evidence"] is False
     hit = res["hits"][0]
     assert hit["note"] == "10_Notes/pcb-review.md"
     assert "# PCB 评审记录" in hit["content"]
-    assert hit["frontmatter"]["status"] == "inbox"
+    assert "excerpt" not in hit, "compact include_content omits duplicate excerpt"
+    assert "frontmatter" not in hit, "compact include_content omits duplicate frontmatter when content carries YAML"
     assert hit["tags"] == ["action-item", "pcb"]
     assert hit["outlinks"] == ["10_Notes/pcb-standard"]
+
+    full = dispatch(
+        "search",
+        {"query": "评审记录", "include_content": True, "limit": 1, "verbosity": "full"},
+        registry,
+    )
+    assert full["requires_note_read_for_full_evidence"] is False
+    assert full["hits"][0]["frontmatter"]["status"] == "inbox"
 
     # Directly mutate using hit["content_hash"] without calling note_read first
     appended = dispatch(
@@ -150,7 +158,7 @@ def test_search_include_content_reuses_document_meta_rows(
 
     res = dispatch(
         "search",
-        {"query": "评审记录", "include_content": True, "limit": 1},
+        {"query": "评审记录", "include_content": True, "limit": 1, "verbosity": "full"},
         registry,
     )
     SearchResponse.model_validate(res)

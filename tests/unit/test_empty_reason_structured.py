@@ -46,21 +46,28 @@ def tools(tmp_path: Path):
 
 
 def test_structured_only_empty_reason_names_the_filters(tools) -> None:
-    """query='' + tags: the detail must name the filter set, not claim that a
-    keyword search found nothing."""
+    """query='' + tags: compact reports no_match_filters + filters dict; full reports prose detail."""
     registry, _ = tools
 
-    payload = dispatch("search", {"query": "", "tags": ["nonexistent-tag-xyz"]}, registry)
+    compact = dispatch("search", {"query": "", "tags": ["nonexistent-tag-xyz"]}, registry)
+    assert compact.get("isError") is not True, compact
+    assert compact["hits"] == []
+    assert compact["empty_reason"]["reason"] == "no_match_filters"
+    assert compact["empty_reason"]["filters"] == {"tags": ["nonexistent-tag-xyz"]}
+    assert compact["empty_reason"]["archive_excluded"] is True
 
+    payload = dispatch(
+        "search",
+        {"query": "", "tags": ["nonexistent-tag-xyz"], "verbosity": "full"},
+        registry,
+    )
     assert payload.get("isError") is not True, payload
     assert payload["hits"] == []
     reason = payload["empty_reason"]
-    assert reason["reason"] == "no_match_in_scope", "the reason enum must not change"
+    assert reason["reason"] == "no_match_in_scope"
     assert "No notes matched the structured filters" in reason["detail"]
     assert "tags=[nonexistent-tag-xyz]" in reason["detail"]
-    assert "No keyword matches" not in reason["detail"], (
-        "a filter-only query ran no keyword search, so the detail must not claim one did"
-    )
+    assert "No keyword matches" not in reason["detail"]
 
 
 def test_structured_only_empty_reason_lists_every_applied_filter(tools) -> None:
@@ -74,6 +81,7 @@ def test_structured_only_empty_reason_lists_every_applied_filter(tools) -> None:
             "status": "archived",
             "note_type": "standard",
             "links_to": "10_Notes/pcb.md",
+            "verbosity": "full",
         },
         registry,
     )
@@ -87,38 +95,40 @@ def test_structured_only_empty_reason_lists_every_applied_filter(tools) -> None:
         "links_to=10_Notes/pcb.md",
     ):
         assert fragment in detail, detail
-    # Whitespace-only query is still a filter-only query.
     assert "No keyword matches" not in detail
 
 
 def test_structured_only_empty_reason_offers_filter_appropriate_suggestions(tools) -> None:
     registry, _ = tools
 
-    payload = dispatch("search", {"query": "", "status": "archived"}, registry)
+    payload = dispatch(
+        "search", {"query": "", "status": "archived", "verbosity": "full"}, registry
+    )
 
     suggestions = " ".join(payload["empty_reason"]["suggestions"])
     assert "note_list(include_tags=true)" in suggestions
     assert "include_archive=true" in suggestions
-    assert "Broaden the query wording" not in suggestions, (
-        "there is no query wording to broaden on a filter-only query"
-    )
+    assert "Broaden the query wording" not in suggestions
 
 
 def test_structured_only_empty_reason_keeps_the_archive_hint(tools) -> None:
     registry, _ = tools
 
-    payload = dispatch("search", {"query": "", "tags": ["nonexistent-tag-xyz"]}, registry)
+    payload = dispatch(
+        "search",
+        {"query": "", "tags": ["nonexistent-tag-xyz"], "verbosity": "full"},
+        registry,
+    )
 
     assert "98_Archive" in payload["empty_reason"]["detail"]
     assert payload["empty_reason"]["scope"]["include_archive"] is False
 
 
 def test_keyword_empty_reason_is_unchanged(tools) -> None:
-    """The non-structured arm keeps its wording: this change must not rewrite
-    the explanation for a real keyword/semantic miss."""
+    """The non-structured arm keeps its wording in verbosity='full'."""
     registry, _ = tools
 
-    payload = dispatch("search", {"query": "zzzzqqqxxx"}, registry)
+    payload = dispatch("search", {"query": "zzzzqqqxxx", "verbosity": "full"}, registry)
 
     assert payload["hits"] == []
     detail = payload["empty_reason"]["detail"]

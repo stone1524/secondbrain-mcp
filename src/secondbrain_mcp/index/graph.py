@@ -283,6 +283,104 @@ def extract_outline(content: str) -> str:
     return "\n".join(outline)
 
 
+def _normalize_relation_targets(raw: Any) -> list[str]:
+    """Extract normalized link targets from frontmatter list/scalar fields
+    such as ``supersedes`` or ``relates_to``."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    seen: set[str] = set()
+    targets: list[str] = []
+    for item in items:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if text.startswith("[[") and text.endswith("]]"):
+            text = text[2:-2].strip()
+        norm = _normalize_wikilink_target(text)
+        if norm and norm.lower() not in seen:
+            seen.add(norm.lower())
+            targets.append(norm)
+    return targets
+
+
+def _stem_key(target: str) -> str:
+    return _strip_md_suffix(target).rsplit("/", 1)[-1].lower()
+
+
+def extract_edges(src_rel: str, content: str) -> list[tuple[str, str, str, str]]:
+    """Extract normalized ``(src, dst, dst_key, rel)`` graph edges from a note:
+    body ``[[wikilinks]]`` (``wikilink``) plus frontmatter ``supersedes`` and
+    ``relates_to``."""
+    fm = parse_frontmatter(content)
+    rows: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(dst: str, rel: str) -> None:
+        key = (dst.lower(), rel)
+        if key in seen:
+            return
+        seen.add(key)
+        rows.append((src_rel, dst, _stem_key(dst), rel))
+
+    for target in extract_wikilinks(content):
+        add(target, "wikilink")
+    for target in _normalize_relation_targets(fm.get("supersedes")):
+        add(target, "supersedes")
+    for target in _normalize_relation_targets(fm.get("relates_to")):
+        add(target, "relates_to")
+    return rows
+
+
+def load_superseded_map(connection: sqlite3.Connection) -> dict[str, list[str]]:
+    """Return ``{superseded_path: [superseding_paths...]}`` for active readable
+    notes marked ``status: superseded|expired`` or targeted by an active
+    ``supersedes`` edge. Private sources are strictly excluded."""
+    try:
+        active_rows = connection.execute(
+            "SELECT d.path, COALESCE(m.status, '') AS status"
+            " FROM documents d LEFT JOIN document_meta m ON m.path = d.path"
+            " WHERE d.active = 1"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    by_stem: dict[str, list[str]] = {}
+    superseded: dict[str, set[str]] = {}
+    for row in active_rows:
+        rel = row["path"]
+        if not read_allowed(rel):
+            continue
+        by_stem.setdefault(_stem_key(rel), []).append(rel)
+        if str(row["status"] or "").strip().lower() in ("superseded", "expired"):
+            superseded.setdefault(rel, set())
+
+    has_edges = (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edges'"
+        ).fetchone()
+        is not None
+    )
+    if has_edges:
+        try:
+            edge_rows = connection.execute(
+                "SELECT e.src, e.dst, e.dst_key FROM edges e"
+                " JOIN documents d ON d.path = e.src AND d.active = 1"
+                " WHERE e.rel = 'supersedes'"
+            ).fetchall()
+        except sqlite3.Error:
+            edge_rows = []
+        for edge in edge_rows:
+            src = edge["src"]
+            if not read_allowed(src):
+                continue
+            dst = str(edge["dst"] or "")
+            dst_key = str(edge["dst_key"] or "").lower()
+            for candidate in by_stem.get(dst_key, ()):
+                if candidate != src and link_matches_target(dst, candidate):
+                    superseded.setdefault(candidate, set()).add(src)
+    return {path: sorted(sources) for path, sources in superseded.items()}
+
+
 def encode_document_meta(content: str) -> tuple[str, str, str, str, str]:
     """Return ``(status, note_type, tags_json, outlinks_json, frontmatter_json)``."""
     fm = parse_frontmatter(content)
@@ -576,25 +674,52 @@ def load_note_graph_meta(
     # candidate rows, not every document's outlinks.
     target_stem = _strip_md_suffix(note_rel).rsplit("/", 1)[-1]
     try:
-        rows = connection.execute(
-            "SELECT d.path, m.outlinks_json FROM documents d"
-            " JOIN document_meta m ON m.path = d.path"
-            " WHERE d.active = 1"
-        ).fetchall()
-        for row in rows:
-            source_path = row["path"]
-            if source_path == note_rel or not read_allowed(source_path):
-                continue
-            if target_stem and target_stem not in str(
-                row["outlinks_json"] or ""
-            ).lower():
-                continue
-            try:
-                links = json.loads(row["outlinks_json"] or "[]")
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if any(link_matches_target(str(link), note_rel) for link in links):
-                backlinks.append(source_path)
+        has_edges = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='edges'"
+            ).fetchone()
+            is not None
+        )
+        if has_edges and target_stem:
+            # O(1) indexed backlink lookup via edges(dst_key, rel).
+            edge_rows = connection.execute(
+                "SELECT DISTINCT e.src, e.dst FROM edges e"
+                " JOIN documents d ON d.path = e.src AND d.active = 1"
+                " WHERE e.dst_key = ? AND e.rel IN ('wikilink', 'relates_to')",
+                (target_stem.lower(),),
+            ).fetchall()
+            seen_src: set[str] = set()
+            for row in edge_rows:
+                source_path = row["src"]
+                if (
+                    source_path == note_rel
+                    or source_path in seen_src
+                    or not read_allowed(source_path)
+                ):
+                    continue
+                if link_matches_target(str(row["dst"]), note_rel):
+                    seen_src.add(source_path)
+                    backlinks.append(source_path)
+        else:
+            rows = connection.execute(
+                "SELECT d.path, m.outlinks_json FROM documents d"
+                " JOIN document_meta m ON m.path = d.path"
+                " WHERE d.active = 1"
+            ).fetchall()
+            for row in rows:
+                source_path = row["path"]
+                if source_path == note_rel or not read_allowed(source_path):
+                    continue
+                if target_stem and target_stem not in str(
+                    row["outlinks_json"] or ""
+                ).lower():
+                    continue
+                try:
+                    links = json.loads(row["outlinks_json"] or "[]")
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if any(link_matches_target(str(link), note_rel) for link in links):
+                    backlinks.append(source_path)
     except sqlite3.Error:
         pass
     backlinks.sort()

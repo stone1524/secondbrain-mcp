@@ -33,12 +33,20 @@ def write_atomic(target: Path | str, content: str, *, encoding: str = "utf-8") -
     return path
 
 
-def append_durable(target: Path | str, content: str, *, encoding: str = "utf-8") -> Path:
-    """Append + fsync. Used for the audit log, where a torn tail loses evidence."""
+def append_durable(
+    target: Path | str,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    sync: bool = True,
+) -> Path:
+    """Append to the audit log. ``sync=True`` (default) fsyncs for durability on
+    mutations and security refusals; ``sync=False`` skips fsync on routine ok reads."""
     path = Path(target)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a", encoding=encoding, newline="") as stream:
         stream.write(content)
         stream.flush()
-        os.fsync(stream.fileno())
+        if sync:
+            os.fsync(stream.fileno())
     return path

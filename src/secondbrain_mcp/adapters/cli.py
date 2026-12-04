@@ -33,6 +33,16 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="Index health")
     sub.add_parser("tools", help="Print the tool manifest as JSON")
+    ctx_parser = sub.add_parser("context", help="Print L0 AI boot context snapshot")
+    ctx_parser.add_argument("--max-catalog", type=int, default=100)
+    ctx_parser.add_argument("--include-archive", action="store_true")
+    cleanup_parser = sub.add_parser(
+        "cleanup", help="Detect cleanup candidates and optionally auto-archive objective ones"
+    )
+    cleanup_parser.add_argument("--apply", action="store_true", help="Execute objective auto-archive (default dry-run)")
+    cleanup_parser.add_argument("--dry-run", action="store_true", help="Plan only (default)")
+    cleanup_parser.add_argument("--policy", default="", help="Optional cleanup-policy.json path")
+    cleanup_parser.add_argument("--max-per-run", type=int, default=200)
     queue_parser = sub.add_parser("review", help="List items awaiting a human decision")
     queue_parser.add_argument("--limit", type=int, default=50)
     eval_parser = sub.add_parser(
@@ -97,6 +107,50 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.command == "status":
         payload = dispatch("index_status", {}, tools)
+    elif args.command == "context":
+        payload = dispatch(
+            "vault_context",
+            {"max_catalog": args.max_catalog, "include_archive": args.include_archive},
+            tools,
+        )
+    elif args.command == "cleanup":
+        from ..core.audit import AuditLog
+        from ..services.archive import ArchiveService
+        from ..services.cleanup import OBJECTIVE_CATEGORIES, run_auto_archive
+        from ..tools.registry import _mark_index_dirty_paths
+
+        enabled = True
+        categories = list(OBJECTIVE_CATEGORIES)
+        max_per_run = int(args.max_per_run)
+        if args.policy:
+            policy_path = Path(args.policy)
+            if policy_path.exists():
+                pol = json.loads(policy_path.read_text(encoding="utf-8"))
+                auto = pol.get("auto_archive") or {}
+                enabled = auto.get("enabled", True) is not False
+                if isinstance(auto.get("categories"), list):
+                    categories = [str(c) for c in auto["categories"]]
+                raw_max = auto.get("max_per_run")
+                if isinstance(raw_max, int) and raw_max > 0:
+                    max_per_run = raw_max
+        do_dry_run = (not args.apply) or bool(args.dry_run)
+        archiver = ArchiveService(
+            root=settings.vault_root,
+            audit=AuditLog(settings.audit_log, agent_label=settings.agent_label or "cli-cleanup"),
+            archive_dirname=settings.archive_dirname,
+            lock_dir=settings.lock_dir,
+            stale_lock_seconds=settings.stale_lock_seconds,
+        )
+        payload = run_auto_archive(
+            settings.vault_root,
+            archiver,
+            enabled=enabled,
+            categories=categories,
+            max_per_run=max_per_run,
+            dry_run=do_dry_run,
+        )
+        if not do_dry_run and payload.get("moved_paths"):
+            _mark_index_dirty_paths(settings.rag_db, payload["moved_paths"])
     elif args.command == "review":
         payload = dispatch("review_queue", {"limit": args.limit}, tools)
     else:
@@ -107,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{hit['score']:.4f}  {hit['note']}" + (f"  [{hit['heading']}]" if hit["heading"] else ""))
         if not payload.get("hits"):
             reason = payload.get("empty_reason", {})
-            print(f"(no hits) {reason.get('detail', '')}".strip())
+            print(f"(no hits) {reason.get('detail') or reason.get('reason', '')}".strip())
         return 0
 
     print(json.dumps(payload, ensure_ascii=False, indent=2))

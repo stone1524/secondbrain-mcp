@@ -73,7 +73,7 @@ def tools(tmp_path: Path):
 def test_every_tool_declares_response_model(tools) -> None:
     """A1: each of the 14 tools carries a pydantic response contract."""
     registry, _ = tools
-    assert len(registry) == 14
+    assert len(registry) == 15
     for name, spec in registry.items():
         assert isinstance(getattr(spec, "output_model", None), type), (
             f"{name} has no output_model"
@@ -113,6 +113,7 @@ def test_success_results_parse_through_each_contract(tools) -> None:
         "index_status": dispatch("index_status", {}, registry),
         "index_rebuild": dispatch("index_rebuild", {}, registry),
         "review_queue": dispatch("review_queue", {}, registry),
+        "vault_context": dispatch("vault_context", {}, registry),
     }
     created = dispatch(
         "note_create",
@@ -198,7 +199,9 @@ def test_conditional_keys_per_arm(tools) -> None:
     note = "40_Persona/Preferences/monthly-review.md"
 
     read = dispatch("note_read", {"note": note}, registry)
-    assert set(read) == {
+    assert set(read) == {"note", "content", "hash", "trust"}
+    read_full = dispatch("note_read", {"note": note, "verbosity": "full"}, registry)
+    assert set(read_full) == {
         "note",
         "content",
         "offset",
@@ -209,17 +212,21 @@ def test_conditional_keys_per_arm(tools) -> None:
         "vault_root",
         "is_demo_vault",
     }
-    assert read["vault_root"] == str(settings.vault_root)
+    assert read_full["vault_root"] == str(settings.vault_root)
 
     listed = dispatch("note_list", {}, registry)
     assert "vault_root" not in listed and "is_demo_vault" not in listed
 
     found = dispatch("search", {"query": "每月 复盘"}, registry)
-    assert "empty_reason" not in found and found["diagnostics"]
+    assert "empty_reason" not in found and "diagnostics" not in found
+    found_full = dispatch("search", {"query": "每月 复盘", "verbosity": "full"}, registry)
+    assert "empty_reason" not in found_full and found_full["diagnostics"]
 
     empty = dispatch("search", {"query": "zzzqqqxxx"}, registry)
     assert empty["empty_reason"]["reason"] == "no_match_in_scope"
-    assert empty["empty_reason"]["scope"]["include_archive"] is False
+    assert empty["empty_reason"]["archive_excluded"] is True
+    empty_full = dispatch("search", {"query": "zzzqqqxxx", "verbosity": "full"}, registry)
+    assert empty_full["empty_reason"]["scope"]["include_archive"] is False
 
     status = dispatch("index_status", {}, registry)
     assert "index_note" not in status, "a healthy index carries no index_note"
@@ -258,4 +265,14 @@ def test_conditional_keys_per_arm(tools) -> None:
     dry = dispatch("archive", {"notes": [{"note": note, "hash": read_again["hash"]}], "dry_run": True}, registry)
     assert dry["manifest"] is None and "rollback" not in dry
     done = dispatch("archive", {"notes": [{"note": note, "hash": read_again["hash"]}], "dry_run": False}, registry)
-    assert done["manifest"] and done["rollback"].startswith("restore(batch_id=")
+    assert done["manifest"] and "rollback" not in done
+    # Full verbosity retains the explicit rollback string
+    restored = dispatch("restore", {"batch_id": done["manifest"], "dry_run": False}, registry)
+    assert restored["restored"] == 1
+    read_third = dispatch("note_read", {"note": note}, registry)
+    done_full = dispatch(
+        "archive",
+        {"notes": [{"note": note, "hash": read_third["hash"]}], "dry_run": False, "verbosity": "full"},
+        registry,
+    )
+    assert done_full["manifest"] and done_full["rollback"].startswith("restore(batch_id=")

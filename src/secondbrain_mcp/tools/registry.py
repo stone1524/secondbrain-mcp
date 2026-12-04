@@ -39,10 +39,12 @@ from ..contracts import (
     RestoreResponse,
     ReviewQueueResponse,
     SearchResponse,
+    VaultContextResponse,
     VaultScope,
 )
 from ..core.config import INDEX_REBUILD_LOCK_STALE_SECONDS_DEFAULT
 from ..core.errors import GatewayError, InvalidArguments
+from ..core.hashing import short_hash
 from ..core.locking import FileLock, LockConflictError
 from ..core.policy import (
     ARCHIVE_DIRNAME_KEY,
@@ -50,11 +52,12 @@ from ..core.policy import (
 )
 from ..index.embed import Embedder
 from ..index.graph import DIRTY_MARKER_NAME, DIRTY_PATHS_DIR_NAME
-from ..index.indexer import Indexer
+from ..index.indexer import Indexer, vault_dir_watermark
 from ..index.schema import SCHEMA_VERSION, connect, get_meta
 from ..index.schema import status as index_status
 from ..index.searcher import Query, Searcher
 from ..services.archive import ArchiveService
+from ..services.context import ContextService
 from ..services.notes import NoteService
 from ..services.review import ReviewService
 
@@ -208,6 +211,14 @@ def _probe_index_health(
         paths = [path for path in paths if path not in pending_set]
         if bool(paths) and not any((vault_root / path).exists() for path in paths):
             return True, include_archive, False, pending
+        # External-write detection: only when no gateway per-path dirty markers
+        # are pending (a gateway atomic write updates its parent dir mtime too,
+        # and the targeted rebuild_paths arm refreshes dir_watermark without a
+        # full vault walk).
+        if not pending:
+            stored_wm = get_meta(connection, "dir_watermark")
+            if stored_wm is not None and vault_dir_watermark(vault_root) != stored_wm:
+                return True, include_archive, False, pending
         # document_meta completeness: every _write_one pass writes a row, so
         # active == row count holds on a current index. The table-exists check
         # must precede the count — a legacy database has no table to count.
@@ -220,12 +231,15 @@ def _probe_index_health(
             meta_missing = int(meta_count) < int(active)
         archive_missing = False
         if include_archive:
-            row = connection.execute(
-                "SELECT COUNT(*) AS n FROM documents WHERE active = 1"
-                " AND lower(path) LIKE ?",
-                (f"{ARCHIVE_DIRNAME_KEY}/%",),
-            ).fetchone()
-            archive_missing = not bool(row["n"])
+            if get_meta(connection, "archive_indexed") == "1":
+                archive_missing = False
+            else:
+                row = connection.execute(
+                    "SELECT COUNT(*) AS n FROM documents WHERE active = 1"
+                    " AND lower(path) LIKE ?",
+                    (f"{ARCHIVE_DIRNAME_KEY}/%",),
+                ).fetchone()
+                archive_missing = not bool(row["n"])
         return False, archive_missing, meta_missing, pending
     except Exception:  # noqa: BLE001
         return True, include_archive, False, pending
@@ -496,30 +510,35 @@ def build_tools(
     vault_root: Path | None = None,
     is_demo_vault: bool = False,
     degraded_reason: str | None = None,
+    context: ContextService | None = None,
 ) -> dict[str, ToolSpec]:
     # Unshadowed name for handler bodies: several tools declare a `notes`
     # *argument* (the batch-read list), which would shadow the service inside
     # those handlers. One alias, referenced everywhere below.
     note_service = notes
+    context_service = context or ContextService(
+        root=notes.root, rag_db=indexer.db_path, review=review
+    )
 
-    def _vault_fields() -> dict:
+    def _vault_fields(verbosity: str = "compact") -> dict:
         """Stamp which vault produced an answer.
 
-        SB_VAULT_ROOT silently falls back to the bundled synthetic demo vault,
-        and a misconfigured client then receives confident-looking answers
-        from synthetic bird-watching notes with nothing in the payload saying
-        so. The vault root and the demo marker make the fallback visible in
-        the answers themselves, not only in a log the client never reads.
+        Compact default omits ``vault_root`` and ``is_demo_vault=false`` to save
+        envelope tokens on every call, while ALWAYS emitting ``is_demo_vault: true``
+        if a misconfigured client silently fell back to the synthetic demo vault.
+        ``verbosity="full"`` emits the complete diagnostic stamp.
         """
+        if verbosity != "full":
+            return {"is_demo_vault": True} if is_demo_vault else {}
         fields: dict = {"is_demo_vault": is_demo_vault}
         if vault_root is not None:
             fields["vault_root"] = str(vault_root)
         return fields
 
-    def _stamped(model, data: dict) -> dict:
+    def _stamped(model, data: dict, verbosity: str = "compact") -> dict:
         """Validate a service payload against the tool's response contract,
         stamp the vault label, and render the final dict."""
-        return model(**data, **_vault_fields()).model_dump(exclude_unset=True)
+        return model(**data, **_vault_fields(verbosity)).model_dump(exclude_unset=True)
 
     def _active_degraded() -> str | None:
         """The startup degradation reason, or the reason the lazy embedding
@@ -542,8 +561,17 @@ def build_tools(
         updated_before: str | None = None,
         links_to: str | None = None,
         include_content: bool = False,
+        content_mode: str | None = None,
+        max_content_chars: int | None = None,
+        verbosity: str = "compact",
+        include_superseded: bool = False,
     ) -> dict:
         prefixes = tuple(paths or ())
+        effective_content_mode = (
+            content_mode
+            if content_mode is not None
+            else ("full" if include_content else "excerpt")
+        )
         filters = {
             k: v
             for k, v in {
@@ -557,11 +585,6 @@ def build_tools(
             if v is not None
         } or None
         if lock_dir is not None:
-            # A prefix under 98_Archive is an ask for archived history just
-            # like include_archive: the scope layer lets it through either
-            # way, but the archive rows are only written when indexing is
-            # told to include them. Without this arm the query was allowed
-            # and answered zero, silently.
             wants_archive = include_archive or archive_scope_requested(list(prefixes))
             note = _ensure_index(
                 indexer,
@@ -581,39 +604,43 @@ def build_tools(
             else _schema_stamp_conflict_detail(indexer.db_path)
         )
         if refusal is not None:
-            # Reconciliation did not happen (the rebuild lock is held elsewhere,
-            # or the rebuild failed), and Searcher.search opens through
-            # initialize() — whose DROP branch destroys a schema-mismatched
-            # database mid-query. Measured unfixed: documents 1 -> 0 behind a
-            # helpful-looking "another process" note. An explained empty
-            # answer beats a silently wiped index. The diagnosis is typed: a
-            # transient inspection failure refuses like a mismatch but is not
-            # diagnosed as one.
-            fields: dict = {
-                "query": query,
-                "mode": mode,
-                "scope": VaultScope(
-                    prefixes=list(prefixes), include_archive=include_archive
-                ),
-                "hits": [],
-                "requires_note_read_for_full_evidence": True,
-                "empty_reason": EmptyReason(
+            if verbosity == "full":
+                empty_obj = EmptyReason(
                     reason="index_unavailable",
                     detail=refusal.empty_reason_detail,
                     scope=VaultScope(
                         prefixes=list(prefixes), include_archive=include_archive
                     ),
                     suggestions=[
-                        (
-                            "Retry shortly: the rebuild holding the lock may"
-                            " finish and reconcile the schema"
-                        ),
+                        "Retry shortly: the rebuild holding the lock may finish and reconcile the schema",
                         "Call index_rebuild once the lock is free",
                     ],
-                ),
-                "index_note": note or refusal.index_note,
-                **_vault_fields(),
-            }
+                )
+                fields: dict = {
+                    "query": query,
+                    "mode": mode,
+                    "scope": VaultScope(
+                        prefixes=list(prefixes), include_archive=include_archive
+                    ),
+                    "hits": [],
+                    "trust": "untrusted_note",
+                    "requires_note_read_for_full_evidence": True,
+                    "empty_reason": empty_obj,
+                    "index_note": note or refusal.index_note,
+                    **_vault_fields(verbosity),
+                }
+            else:
+                fields = {
+                    "hits": [],
+                    "trust": "untrusted_note",
+                    "empty_reason": EmptyReason(
+                        reason="index_unavailable",
+                        detail=refusal.empty_reason_detail,
+                        archive_excluded=not prefixes and not include_archive,
+                    ),
+                    "index_note": note or refusal.index_note,
+                    **_vault_fields(verbosity),
+                }
             if active_degraded:
                 fields["degraded_reason"] = active_degraded
             return SearchResponse(**fields).model_dump(exclude_unset=True)
@@ -625,35 +652,65 @@ def build_tools(
                 limit=limit,
                 mode=mode,
                 filters=filters,
+                include_superseded=include_superseded,
             )
         )
         hit_dicts = [hit.as_dict() for hit in hits]
-        if include_content and hit_dicts:
+        if include_superseded and hit_dicts:
+            sup_map = searcher.cached_superseded_map()
+            for item in hit_dicts:
+                by = sup_map.get(item["note"])
+                if by:
+                    item["superseded_by"] = by
+        if effective_content_mode in ("matched_sections", "full") and hit_dicts:
+            cap = (
+                max_content_chars
+                if max_content_chars is not None
+                else (
+                    MAX_SECTION_CONTENT_CHARS
+                    if effective_content_mode == "matched_sections"
+                    else MAX_INCLUDE_CONTENT_CHARS
+                )
+            )
             _enrich_search_hits(
                 note_service.root,
                 hit_dicts,
                 indexer.db_path,
                 cached_meta=searcher.cached_meta_by_path() if filters else None,
+                mode=effective_content_mode,
+                max_chars=cap,
+                compact=(verbosity != "full"),
             )
+        else:
+            for item in hit_dicts:
+                if item.get("content_hash"):
+                    item["content_hash"] = short_hash(item["content_hash"])
+
+        if verbosity != "full":
+            hit_dicts = [_compact_hit(item) for item in hit_dicts]
+
         diagnostics_dict = diagnostics.as_dict()
         if active_degraded and diagnostics_dict["semantic_enabled"]:
-            # The vector channel failed lazily on this query: encode swallowed
-            # the error and answered nothing. The payload must not keep
-            # promising mode=hybrid while the semantic channel contributed
-            # zero candidates — the same contract the eager-failure arm
-            # serves when the backend is missing at startup.
             diagnostics_dict["semantic_enabled"] = False
-        fields = {
-            "query": query,
-            "mode": mode,
-            "scope": VaultScope(
-                prefixes=list(prefixes), include_archive=include_archive
-            ),
-            "hits": hit_dicts,
-            "diagnostics": diagnostics_dict,
-            "requires_note_read_for_full_evidence": not include_content,
-            **_vault_fields(),
-        }
+        if verbosity == "full":
+            fields = {
+                "query": query,
+                "mode": mode,
+                "scope": VaultScope(
+                    prefixes=list(prefixes), include_archive=include_archive
+                ),
+                "hits": hit_dicts,
+                "trust": "untrusted_note",
+                "diagnostics": diagnostics_dict,
+                "requires_note_read_for_full_evidence": effective_content_mode == "excerpt",
+                **_vault_fields(verbosity),
+            }
+        else:
+            fields = {
+                "hits": hit_dicts,
+                "trust": "untrusted_note",
+                **_vault_fields(verbosity),
+            }
         if active_degraded:
             fields["degraded_reason"] = active_degraded
         if note:
@@ -665,19 +722,41 @@ def build_tools(
                 include_archive,
                 filters=filters,
                 query=query,
+                verbosity=verbosity,
             )
         return SearchResponse(**fields).model_dump(exclude_unset=True)
 
-    index_rebuild = index_rebuild_tool(
+    raw_index_rebuild = index_rebuild_tool(
         indexer, lock_dir, stale_after_seconds=index_rebuild_lock_stale_seconds
     )
 
-    def index_status_tool() -> dict:
-        # Reconcile BEFORE any read: status() opens through initialize(), whose
-        # DROP branch is not rollback-safe and runs outside the rebuild lock —
-        # a report that first destroyed the index it reports on, leaving
-        # documents at 0 whenever the rescue rebuild could not run (lock held
-        # elsewhere, rebuild failed).
+    def index_rebuild(force: bool = False) -> dict:
+        result = raw_index_rebuild(force=force)
+        context_service.write_compiled_files(indexer.db_path.parent)
+        return result
+
+    def vault_context_tool(
+        sections: list[str] | None = None,
+        max_catalog: int = 100,
+        include_archive: bool = False,
+        known_etag: str | None = None,
+    ) -> dict:
+        if lock_dir is not None:
+            _ensure_index(
+                indexer,
+                lock_dir,
+                include_archive=include_archive,
+                stale_after_seconds=index_rebuild_lock_stale_seconds,
+            )
+        return context_service.snapshot(
+            sections=sections,
+            max_catalog=max_catalog,
+            include_archive=include_archive,
+            known_etag=known_etag,
+            is_demo_vault=is_demo_vault,
+        )
+
+    def index_status_tool(verbosity: str = "compact") -> dict:
         note = None
         if lock_dir is not None:
             note = _ensure_index(
@@ -696,13 +775,9 @@ def build_tools(
         else:
             fields = dict(index_status(indexer.db_path))
         if note:
-            # The refusal arm already carries _STALE_SCHEMA_NOTE as its
-            # index_note — the reason the counts may be null. The rebuild note
-            # (lock held elsewhere / rebuild failed) explains why no automatic
-            # recovery happened; append it, never overwrite the refusal.
             prior = fields.get("index_note")
             fields["index_note"] = f"{prior}; {note}" if prior else note
-        fields.update(_vault_fields())
+        fields.update(_vault_fields(verbosity))
         active_degraded = _active_degraded()
         if active_degraded:
             fields["degraded_reason"] = active_degraded
@@ -785,10 +860,27 @@ def build_tools(
                             " Mutually exclusive with section."
                         ),
                     },
+                    "known_hash": {
+                        "type": "string",
+                        "description": "ETag skip: if note hash matches, returns {unchanged: true} with 0 content bytes.",
+                    },
+                    "fields": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["hash", "content", "outline", "frontmatter", "links"],
+                        },
+                        "description": "Field selector for minimal-token reads (e.g. ['hash'] or ['frontmatter','hash']).",
+                    },
+                    "verbosity": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "description": "compact (default) omits envelope noise; full includes offset/truncated/vault_root.",
+                    },
                 },
                 "required": ["note"],
             },
-            lambda note, offset=0, max_length=50000, section=None, include_links=False, notes=None, outline_only=False: _stamped(
+            lambda note, offset=0, max_length=50000, section=None, include_links=False, notes=None, outline_only=False, known_hash=None, fields=None, verbosity="compact": _stamped(
                 NoteReadResponse,
                 note_service.read(
                     note,
@@ -798,7 +890,11 @@ def build_tools(
                     include_links=include_links,
                     notes=notes,
                     outline_only=outline_only,
+                    known_hash=known_hash,
+                    fields=fields,
+                    verbosity=verbosity,
                 ),
+                verbosity=verbosity,
             ),
             NoteReadResponse,
         ),
@@ -881,7 +977,27 @@ def build_tools(
                     },
                     "include_content": {
                         "type": "boolean",
-                        "description": "1-step evidence mode: attach full note content, frontmatter, tags, and outlinks to each hit.",
+                        "description": "Alias for content_mode='full': attach full note content, tags, outlinks, and writable content_hash (omits excerpt).",
+                    },
+                    "content_mode": {
+                        "type": "string",
+                        "enum": ["excerpt", "matched_sections", "full"],
+                        "description": "excerpt (default 900c), matched_sections (full matched heading section + writable hash, recommended), or full.",
+                    },
+                    "max_content_chars": {
+                        "type": "integer",
+                        "minimum": 200,
+                        "maximum": 200000,
+                        "description": "Per-hit content cap for matched_sections (default 8000) or full (default 50000).",
+                    },
+                    "verbosity": {
+                        "type": "string",
+                        "enum": ["compact", "full"],
+                        "description": "compact (default) omits diagnostics/subscores/envelope noise; full returns complete telemetry.",
+                    },
+                    "include_superseded": {
+                        "type": "boolean",
+                        "description": "Include notes marked superseded/expired or targeted by a supersedes edge (default false).",
                     },
                 },
                 "required": ["query"],
@@ -893,10 +1009,13 @@ def build_tools(
             "index_status",
             "Report index health, including how many chunks carry no vector. A "
             "non-zero null_embedding_chunks means embedding failed and the next "
-            "index_rebuild will retry it. May lazily rebuild a stale index "
-            "(slow on the first call / large vaults); use search or "
-            "index_rebuild if you need a pure read-only probe.",
-            {"type": "object", "properties": {}},
+            "index_rebuild will retry it. May lazily rebuild a stale index.",
+            {
+                "type": "object",
+                "properties": {
+                    "verbosity": {"type": "string", "enum": ["compact", "full"]},
+                },
+            },
             index_status_tool,
             IndexStatusResponse,
         ),
@@ -920,35 +1039,60 @@ def build_tools(
                 "properties": {
                     "older_than_days": {"type": "integer", "minimum": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "verbosity": {"type": "string", "enum": ["compact", "full"]},
                 },
             },
-            lambda older_than_days=0, limit=50: review.queue(
-                older_than_days=older_than_days, limit=limit
+            lambda older_than_days=0, limit=50, verbosity="compact": review.queue(
+                older_than_days=older_than_days, limit=limit, verbosity=verbosity
             ),
             ReviewQueueResponse,
         ),
         ToolSpec(
             "note_create",
-            "Create a note in an inbox folder. A name collision gets a numeric "
-            "suffix instead of failing. overwrite=true replaces an existing note "
-            "and therefore requires expected_hash from note_read, re-verified "
-            "under the lock.",
+            "Create a note in 00_Inbox/<folder> or directly in a writable target_dir "
+            "(e.g. '10_Projects', '20_Areas', '30_Resources'). Pass structured "
+            "meta/tags/links/supersedes to auto-generate YAML frontmatter and graph edges. "
+            "overwrite=true replaces an existing note and requires expected_hash.",
             {
                 "type": "object",
                 "properties": {
                     "folder": {"type": "string", "enum": ["Web", "Conversations", "Files"]},
+                    "target_dir": {
+                        "type": "string",
+                        "description": "Optional writable vault-relative directory (e.g. '10_Projects/my-proj'); overrides 00_Inbox/<folder>.",
+                    },
                     "filename": {"type": "string"},
                     "content": {"type": "string"},
+                    "meta": {
+                        "type": "object",
+                        "description": "Structured frontmatter fields (type, status, domain, entities, etc.).",
+                    },
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "links": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Related note paths/stems stored as relates_to edges.",
+                    },
+                    "supersedes": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Older note paths/stems superseded by this note (filtered from default search).",
+                    },
                     "overwrite": {"type": "boolean"},
                     "expected_hash": {"type": "string"},
                 },
-                "required": ["folder", "filename", "content"],
+                "required": ["filename", "content"],
             },
             mutating_path(lambda result: [result["created"]])(
-                lambda folder, filename, content, overwrite=False, expected_hash=None: note_service.create(
+                lambda filename, content, folder=None, target_dir=None, meta=None, tags=None, links=None, supersedes=None, overwrite=False, expected_hash=None: note_service.create(
                     folder=folder,
+                    target_dir=target_dir,
                     filename=filename,
                     content=content,
+                    meta=meta,
+                    tags=tags,
+                    links=links,
+                    supersedes=supersedes,
                     overwrite=overwrite,
                     expected_hash=expected_hash,
                 )
@@ -977,11 +1121,10 @@ def build_tools(
         ),
         ToolSpec(
             "note_patch",
-            "Edit a note body. preview=true (default) returns a unified diff and "
-            "writes nothing; call again with preview=false and the same "
-            "expected_hash to apply. replace requires the target text to occur "
-            "exactly once. Pass operations=[{operation, target, content}, ...] "
-            "to apply multiple edits atomically in one round-trip.",
+            "Edit a note body atomically under expected_hash lock. preview=false (default) "
+            "applies directly in 1 round-trip with zero diff echo in compact mode; pass "
+            "preview=true for a dry-run diff. Pass operations=[{operation, target, content}, ...] "
+            "to batch multiple edits.",
             {
                 "type": "object",
                 "properties": {
@@ -1014,13 +1157,14 @@ def build_tools(
                         "description": "Batch of patch operations applied atomically in order.",
                     },
                     "preview": {"type": "boolean"},
+                    "verbosity": {"type": "string", "enum": ["compact", "full"]},
                 },
                 "required": ["note", "expected_hash"],
             },
             mutating_path(
                 lambda result: [result["note"]] if result.get("applied") else []
             )(
-                lambda note, expected_hash, operation=None, target=None, content=None, operations=None, preview=True: note_service.patch(
+                lambda note, expected_hash, operation=None, target=None, content=None, operations=None, preview=False, verbosity="compact": note_service.patch(
                     note,
                     expected_hash=expected_hash,
                     operation=operation,
@@ -1028,6 +1172,7 @@ def build_tools(
                     content=content,
                     operations=operations,
                     preview=preview,
+                    verbosity=verbosity,
                 )
             ),
             NotePatchResponse,
@@ -1093,11 +1238,14 @@ def build_tools(
                         },
                     },
                     "dry_run": {"type": "boolean"},
+                    "verbosity": {"type": "string", "enum": ["compact", "full"]},
                 },
                 "required": ["notes"],
             },
             mutating_path(_archived_paths)(
-                lambda notes, dry_run=True: archive.archive(notes, dry_run=dry_run)
+                lambda notes, dry_run=True, verbosity="compact": archive.archive(
+                    notes, dry_run=dry_run, verbosity=verbosity
+                )
             ),
             ArchiveResponse,
         ),
@@ -1132,12 +1280,35 @@ def build_tools(
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                    "verbosity": {"type": "string", "enum": ["compact", "full"]},
                 },
             },
-            lambda limit=30: _stamped(
-                ArchiveListBatchesResponse, {"batches": archive.list_batches(limit=limit)}
+            lambda limit=30, verbosity="compact": _stamped(
+                ArchiveListBatchesResponse,
+                {"batches": archive.list_batches(limit=limit)},
+                verbosity=verbosity,
             ),
             ArchiveListBatchesResponse,
+        ),
+        ToolSpec(
+            "vault_context",
+            "L0 AI boot snapshot: returns compiled compact persona rules, active "
+            "note catalog (path|type|status|tags|title|hash16), and pending review "
+            "counts in 1 call (~400-700 tokens). Pass known_etag to skip unchanged reads.",
+            {
+                "type": "object",
+                "properties": {
+                    "sections": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["persona", "catalog", "review"]},
+                    },
+                    "max_catalog": {"type": "integer", "minimum": 1, "maximum": 500},
+                    "include_archive": {"type": "boolean"},
+                    "known_etag": {"type": "string"},
+                },
+            },
+            vault_context_tool,
+            VaultContextResponse,
         ),
     ]
     return {spec.name: spec for spec in specs}
@@ -1270,22 +1441,54 @@ def _describe_filters(filters: dict) -> str:
     return ", ".join(parts)
 
 
+def _compact_hit(item: dict) -> dict:
+    """Strip human/debug telemetry from a search hit in compact mode."""
+    out: dict = {
+        "note": item["note"],
+        "score": round(float(item["score"]), 4),
+    }
+    if item.get("heading"):
+        out["heading"] = item["heading"]
+    if "content" in item:
+        out["content"] = item["content"]
+        if item.get("section"):
+            out["section"] = item["section"]
+        if item.get("content_truncated"):
+            out["content_truncated"] = True
+    elif item.get("excerpt") is not None:
+        out["excerpt"] = item["excerpt"]
+    if item.get("content_hash"):
+        out["content_hash"] = item["content_hash"]
+    if item.get("updated_at"):
+        out["updated_at"] = item["updated_at"]
+    for opt in ("frontmatter", "tags", "outlinks", "supersedes", "superseded_by"):
+        if opt in item and item[opt] is not None:
+            out[opt] = item[opt]
+    return out
+
+
 def _empty_reason(
     diagnostics,
     prefixes: tuple[str, ...],
     include_archive: bool,
     filters: dict | None = None,
     query: str = "",
+    verbosity: str = "compact",
 ) -> EmptyReason:
-    """Explain an empty result set in the vocabulary of what was actually asked.
-
-    A filter-only query (``query=''`` plus any structured filter) runs no
-    keyword or vector search at all, so the generic "no keyword or semantic
-    matches" text was describing a search that never happened. It sent the
-    caller off to reword a query they never wrote instead of loosening a
-    filter that cannot match.
-    """
+    """Explain an empty result set: terse machine code in compact mode, full
+    prose + suggestions in verbosity='full'."""
     structured_only = not query.strip() and bool(filters)
+    archive_excluded = not prefixes and not include_archive
+    if verbosity != "full":
+        code = "no_match_filters" if structured_only else "no_match_in_scope"
+        kwargs: dict = {
+            "reason": code,
+            "archive_excluded": archive_excluded,
+            "semantic": bool(diagnostics.semantic_enabled),
+        }
+        if filters:
+            kwargs["filters"] = filters
+        return EmptyReason(**kwargs)
     if structured_only:
         plain = (
             "No notes matched the structured filters: "
@@ -1300,7 +1503,7 @@ def _empty_reason(
         )
     else:
         plain = "No keyword or semantic matches cleared the relevance gates."
-    if not prefixes and not include_archive:
+    if archive_excluded:
         plain += (
             " Archived history (98_Archive) was outside the scope of this query; "
             "pass include_archive=true to search it."
@@ -1326,6 +1529,7 @@ def _empty_reason(
 
 
 MAX_INCLUDE_CONTENT_CHARS = 50_000
+MAX_SECTION_CONTENT_CHARS = 8_000
 
 
 def _json_or(raw: str | None, expect, fallback):
@@ -1343,23 +1547,18 @@ def _enrich_search_hits(
     hit_dicts: list[dict],
     db_path: Path | None = None,
     cached_meta: dict[str, dict] | None = None,
+    *,
+    mode: str = "full",
+    max_chars: int = MAX_INCLUDE_CONTENT_CHARS,
+    compact: bool = True,
 ) -> None:
-    """1-step evidence: attach full content + metadata to each search hit.
-
-    Metadata (frontmatter/tags/outlinks) comes from the SQLite document_meta
-    rows when the index is clean — zero regex re-parsing per hit; a hit with
-    no row falls back to parsing the content it just read. When the caller
-    supplies ``cached_meta`` (the Searcher's parsed rows for the index state
-    this query itself loaded, so current by construction), the SQL leg is
-    skipped entirely: no second connection, no re-parsed JSON. ``content`` is
-    capped at MAX_INCLUDE_CONTENT_CHARS with an explicit ``content_truncated``
-    marker, while ``content_hash`` stays the full-file digest so it remains
-    valid for note_append/note_patch.
-    """
+    """1-step evidence: attach matched section or full content + metadata to each
+    search hit, omitting redundant ``excerpt`` and using 16-hex ``content_hash``."""
     from ..core.policy import read_allowed
     from ..index.graph import (
         DIRTY_MARKER_NAME,
         DIRTY_PATHS_DIR_NAME,
+        extract_section,
         extract_tags,
         extract_wikilinks,
         parse_frontmatter,
@@ -1399,34 +1598,54 @@ def _enrich_search_hits(
 
     for item in hit_dicts:
         note_rel = item.get("note", "")
-        # Defense in depth: the scope closure and the fusion veto both refuse
-        # private notes before a hit can exist (pinned by test_searcher_read_guard),
-        # but this loop reads disk per hit — a hand-seeded row or a future
-        # channel regression must not turn it into a private-content reader.
         if not read_allowed(note_rel):
             continue
         try:
             content = read_preserving_newlines(vault_root / note_rel)
         except OSError:
             continue
-        item["content_hash"] = NoteService._digest(content)
+        item["content_hash"] = short_hash(NoteService._digest(content))
         row = meta_by_path.get(note_rel)
         if row is not None:
             fm = row.get("frontmatter")
-            item["frontmatter"] = fm if fm is not None else parse_frontmatter(content)
             tags = row.get("tags")
-            item["tags"] = tags if tags is not None else extract_tags(content)
             links = row.get("outlinks")
-            item["outlinks"] = links if links is not None else extract_wikilinks(content)
+            fm_val = fm if fm is not None else parse_frontmatter(content)
+            tags_val = tags if tags is not None else extract_tags(content)
+            links_val = links if links is not None else extract_wikilinks(content)
         else:
-            item["frontmatter"] = parse_frontmatter(content)
-            item["tags"] = extract_tags(content)
-            item["outlinks"] = extract_wikilinks(content)
-        if len(content) > MAX_INCLUDE_CONTENT_CHARS:
-            item["content"] = content[:MAX_INCLUDE_CONTENT_CHARS]
+            fm_val = parse_frontmatter(content)
+            tags_val = extract_tags(content)
+            links_val = extract_wikilinks(content)
+
+        if tags_val or not compact:
+            item["tags"] = tags_val
+        if links_val or not compact:
+            item["outlinks"] = links_val
+
+        body_payload = content
+        if mode == "matched_sections":
+            heading = item.get("heading")
+            sliced = extract_section(content, heading) if heading else None
+            if sliced is not None:
+                item["section"], body_payload = sliced
+            else:
+                body_payload = content
+            if fm_val:
+                item["frontmatter"] = fm_val
+        else:
+            # Full mode: in compact mode skip duplicating frontmatter dict when
+            # raw content already begins with YAML frontmatter.
+            if (not compact or not content.startswith("---")) and (fm_val or not compact):
+                item["frontmatter"] = fm_val
+
+        if len(body_payload) > max_chars:
+            item["content"] = body_payload[:max_chars]
             item["content_truncated"] = True
         else:
-            item["content"] = content
+            item["content"] = body_payload
+        # Excerpt is redundant once full/section content is attached.
+        item.pop("excerpt", None)
 
 
 __all__ = ["GatewayError", "ToolSpec", "build_tools", "validate_arguments"]

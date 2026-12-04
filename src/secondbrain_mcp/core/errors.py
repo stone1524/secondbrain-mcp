@@ -40,43 +40,55 @@ class GatewayError(Exception):
 
 
 class PathDenied(GatewayError):
-    def __init__(self, message: str = "Path is outside the permitted area"):
-        super().__init__("PATH_DENIED", message, "Use a vault-relative path inside a readable zone")
+    def __init__(self, message: str = "path outside permitted area"):
+        super().__init__("PATH_DENIED", message, "path:vault_relative_readable")
 
 
 class PrivateDenied(GatewayError):
-    def __init__(self, message: str = "Private notes are not readable through this gateway"):
-        super().__init__("PRIVATE_DENY", message, "Choose a note outside the private zone")
+    def __init__(self, message: str = "private zone denied"):
+        super().__init__("PRIVATE_DENY", message, "zone:outside_95_private")
 
 
 class HashConflict(GatewayError):
-    def __init__(self, message: str = "Note changed since it was read"):
+    def __init__(
+        self,
+        message: str = "note changed since read",
+        *,
+        actual_hash: str | None = None,
+        total_length: int | None = None,
+    ):
+        details: dict = {}
+        if actual_hash is not None:
+            details["actual_hash"] = actual_hash
+        if total_length is not None:
+            details["total_length"] = total_length
         super().__init__(
             "HASH_CONFLICT",
             message,
-            "Call note_read again and pass the hash it returns as expected_hash",
+            "note_read->expected_hash",
+            details=details,
         )
 
 
 class LockBusy(GatewayError):
-    def __init__(self, message: str = "Note is being modified by another agent"):
-        super().__init__("LOCK_BUSY", message, "Retry in a few seconds")
+    def __init__(self, message: str = "note locked by another writer"):
+        super().__init__("LOCK_BUSY", message, "retry_after_delay")
 
 
 class HashRequired(GatewayError):
     def __init__(self) -> None:
         super().__init__(
             "HASH_REQUIRED",
-            "expected_hash is required for every mutating operation",
-            "Call note_read first and pass the hash it returns",
+            "expected_hash required",
+            "note_read->expected_hash",
         )
 
 
 class NoteNotFound(GatewayError):
     def __init__(self, note: str) -> None:
-        super().__init__("NOTE_NOT_FOUND", f"Note does not exist: {note}", "Check the path with note_list")
+        super().__init__("NOTE_NOT_FOUND", f"not found: {note}", "note_list->check_path")
 
 
 class InvalidArguments(GatewayError):
     def __init__(self, message: str, recovery: str | None = None):
-        super().__init__("INVALID_ARGUMENTS", message, recovery)
+        super().__init__("INVALID_ARGUMENTS", message, recovery or "check_tool_schema")

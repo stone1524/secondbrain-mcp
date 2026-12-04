@@ -100,12 +100,28 @@ class AuditLog:
                 return self.GENESIS
             window *= 8
 
-    def record(self, operation: str, note: str, *, phase: str = "intent", **details) -> str:
+    def record(
+        self,
+        operation: str,
+        note: str,
+        *,
+        phase: str = "intent",
+        durable: bool = True,
+        **details,
+    ) -> str:
         with AuditLog._append_gate:
-            return self._record_serialized(operation, note, phase=phase, **details)
+            return self._record_serialized(
+                operation, note, phase=phase, durable=durable, **details
+            )
 
     def _record_serialized(
-        self, operation: str, note: str, *, phase: str, **details
+        self,
+        operation: str,
+        note: str,
+        *,
+        phase: str,
+        durable: bool = True,
+        **details,
     ) -> str:
         # Reserved keys are set below and cannot be overridden by a caller's
         # detail payload; a collision would otherwise be a TypeError at runtime.
@@ -144,7 +160,9 @@ class AuditLog:
                     payload["prev"] = last
                     payload["hash"] = digest
                     append_durable(
-                        self.log_path, json.dumps(payload, ensure_ascii=False) + "\n"
+                        self.log_path,
+                        json.dumps(payload, ensure_ascii=False) + "\n",
+                        sync=durable,
                     )
                     self._last_hash = digest
                     return digest

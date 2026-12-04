@@ -1,27 +1,10 @@
 """Response contracts: the wire shape of every tool, defined once.
 
-Before this module the response dicts were assembled inline at fifteen sites
-across five modules (registry, notes, archive, review, index), so no single
-place knew what a tool's answer looked like. Here is that place: one pydantic
-model per tool, values unchanged. Field order follows the existing key order
-on every arm except two — search's empty-success arm, where ``empty_reason``
-now precedes the vault stamp, and note_patch's applied arm, where ``diff``
-precedes ``applied``/``hash`` — key sets and values are identical everywhere;
-JSON object order carries no semantics.
-
-Dump rule: construction sites call ``model_dump(exclude_unset=True)`` so a
-field the arm never passed stays *absent* from the payload — the pre-contract
-dicts expressed "not applicable" as a missing key (``empty_reason`` only when
-a search is empty, ``index_note`` only when something happened to the index),
-and that presence/absence is contractual. Required fields have no default, so
-a caller that forgets one fails at construction, not on the wire.
-
-Two deliberate exclusions, both because ``tests/unit/test_docs_consistency.py``
-pins those files at line level: ``index/searcher.py`` keeps ``Hit.as_dict`` /
-``SearchDiagnostics.as_dict`` as the dataclass-to-dict step (the models here
-validate what they produce), and ``index/schema.py``'s ``status()`` dict is
-validated by ``IndexStatusResponse`` at the registry instead of being rebuilt
-inside the pinned file.
+AI-first compact defaults: callers receive minimal machine payloads by default
+(``verbosity="compact"``) and can opt into ``verbosity="full"`` for diagnostic
+envelopes. Every conditional field is default-unset optional and serialized via
+``model_dump(exclude_unset=True)``, while ``extra="forbid"`` catches contract
+drift loudly.
 """
 
 from __future__ import annotations
@@ -50,22 +33,25 @@ class VaultScope(Response):
 
 class SearchHit(Response):
     note: str
-    heading: str | None
-    excerpt: str
-    content_hash: str | None
-    updated_at: str | None
     score: float
-    lexical_score: float
-    semantic_score: float
-    lexical_rank: int | None
-    semantic_rank: int | None
-    matched_terms: list[str]
-    trust: Literal["untrusted_note"] = "untrusted_note"
+    heading: str | None = None
+    excerpt: str | None = None
+    content_hash: str | None = None
+    updated_at: str | None = None
+    lexical_score: float | None = None
+    semantic_score: float | None = None
+    lexical_rank: int | None = None
+    semantic_rank: int | None = None
+    matched_terms: list[str] | None = None
+    trust: Literal["untrusted_note"] | None = None
+    section: str | None = None
     content: str | None = None
     content_truncated: bool | None = None
     frontmatter: dict[str, Any] | None = None
     tags: list[str] | None = None
     outlinks: list[str] | None = None
+    supersedes: list[str] | None = None
+    superseded_by: list[str] | None = None
 
 
 class SearchDiagnostics(Response):
@@ -79,9 +65,12 @@ class SearchDiagnostics(Response):
 
 class EmptyReason(Response):
     reason: str
-    detail: str
-    scope: VaultScope
-    suggestions: list[str]
+    archive_excluded: bool | None = None
+    semantic: bool | None = None
+    filters: dict[str, Any] | None = None
+    detail: str | None = None
+    scope: VaultScope | None = None
+    suggestions: list[str] | None = None
 
 
 class ReviewItemDetail(Response):
@@ -123,30 +112,20 @@ class ErrorBody(Response):
 
 
 class ErrorEnvelope(Response):
-    """The cross-tool error body: ``{"isError": true, "error": {...}}``.
-
-    Rendered by the dispatch/adapter layer for every GatewayError and the
-    unknown-tool arm; not published as any tool's outputSchema (error arms
-    carry the compact JSON as text only), but parsed by tests and available
-    to clients that want a typed view of a refusal.
-    """
+    """The cross-tool error body: ``{"isError": true, "error": {...}}``."""
 
     isError: bool
     error: ErrorBody
 
 
 # ---------- tool responses ----------
-#
-# Envelope fields: ``vault_root`` is unset when no vault root was configured;
-# ``is_demo_vault`` is always present on the stamped tools (note_read, search,
-# index_status, archive_list_batches) and absent on the rest — exactly the
-# pre-contract key sets.
 
 
 class NoteReadBatchItem(Response):
     note: str
     ok: bool
     content: str | None = None
+    unchanged: bool | None = None
     offset: int | None = None
     total_length: int | None = None
     truncated: bool | None = None
@@ -162,18 +141,14 @@ class NoteReadBatchItem(Response):
 
 
 class NoteReadResponse(Response):
-    """Built in two steps: NoteService constructs the seven content fields
-    (stamp fields unset), the registry's _stamped() adds the vault label. Both
-    stamp fields stay unset-optional for that reason; the registry always
-    passes them, so the wire payload always carries is_demo_vault."""
-
     note: str
-    content: str
-    offset: int
-    total_length: int
-    truncated: bool
     hash: str
     trust: Literal["untrusted_note"]
+    content: str | None = None
+    unchanged: bool | None = None
+    offset: int | None = None
+    total_length: int | None = None
+    truncated: bool | None = None
     section: str | None = None
     outline_only: bool | None = None
     frontmatter: dict[str, Any] | None = None
@@ -182,7 +157,7 @@ class NoteReadResponse(Response):
     backlinks: list[str] | None = None
     batch: list[NoteReadBatchItem] | None = None
     vault_root: str | None = None
-    is_demo_vault: bool = False
+    is_demo_vault: bool | None = None
 
 
 class NoteListItem(Response):
@@ -202,21 +177,23 @@ class NoteListResponse(Response):
 
 
 class SearchResponse(Response):
-    query: str
-    mode: str
-    scope: VaultScope
     hits: list[SearchHit]
+    trust: Literal["untrusted_note"] = "untrusted_note"
+    query: str | None = None
+    mode: str | None = None
+    scope: VaultScope | None = None
     diagnostics: SearchDiagnostics | None = None
-    requires_note_read_for_full_evidence: bool
+    requires_note_read_for_full_evidence: bool | None = None
     empty_reason: EmptyReason | None = None
     vault_root: str | None = None
-    is_demo_vault: bool
+    is_demo_vault: bool | None = None
     degraded_reason: str | None = None
     index_note: str | None = None
 
 
 class IndexStatusResponse(Response):
     schema_version: int
+    db_path: str
     generation: int | None = None
     documents: int | None = None
     chunks: int | None = None
@@ -225,18 +202,13 @@ class IndexStatusResponse(Response):
     lexical_only_chunks: int | None = None
     documents_embedded: int | None = None
     documents_failed_embedding: int | None = None
-    db_path: str
     index_note: str | None = None
     vault_root: str | None = None
-    is_demo_vault: bool
+    is_demo_vault: bool | None = None
     degraded_reason: str | None = None
 
 
 class IndexRebuildResponse(Response):
-    """``IndexReport.as_dict()`` plus the report's ``details`` keys, which vary
-    by run — ``extra="allow"`` keeps unknown detail keys valid instead of
-    failing the contract on a future counter."""
-
     model_config = ConfigDict(extra="allow")
 
     indexed: int
@@ -274,14 +246,11 @@ class NoteAppendResponse(Response):
 
 
 class NotePatchResponse(Response):
-    """One model for both arms: the preview arm carries operation/hash_before/
-    hash_after/requires_confirmation, the applied arm carries applied/hash.
-    The unset halves stay absent from the payload."""
-
     note: str
     preview: bool
     operation: str | None = None
-    diff: str
+    diff: str | None = None
+    ops: int | None = None
     hash_before: str | None = None
     hash_after: str | None = None
     requires_confirmation: bool | None = None
@@ -320,4 +289,15 @@ class RestoreResponse(Response):
 class ArchiveListBatchesResponse(Response):
     batches: list[ArchiveBatchItem]
     vault_root: str | None = None
-    is_demo_vault: bool
+    is_demo_vault: bool | None = None
+
+
+class VaultContextResponse(Response):
+    etag: str
+    trust: Literal["untrusted_note"] = "untrusted_note"
+    unchanged: bool | None = None
+    persona: list[str] | None = None
+    catalog: list[str] | None = None
+    catalog_total: int | None = None
+    review_counts: dict[str, int] | None = None
+    is_demo_vault: bool | None = None

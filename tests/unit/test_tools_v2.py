@@ -142,6 +142,7 @@ def test_tool_surface_is_narrow_and_complete(tools) -> None:
         "archive",
         "restore",
         "archive_list_batches",
+        "vault_context",
     ):
         assert required in names, f"missing tool: {required}"
     # The old surface exposed both search_notes and rag_search, leaving callers to
@@ -698,28 +699,37 @@ def test_empty_search_explains_scope(tools) -> None:
     payload = dispatch("search", {"query": "zzzzqqqxxx"}, registry)
     assert payload["hits"] == []
     assert payload["empty_reason"]["reason"] == "no_match_in_scope"
-    assert "98_Archive" in payload["empty_reason"]["detail"]
+    assert payload["empty_reason"]["archive_excluded"] is True
+    full = dispatch("search", {"query": "zzzzqqqxxx", "verbosity": "full"}, registry)
+    assert "98_Archive" in full["empty_reason"]["detail"]
 
 
 def test_search_returns_untrusted_marker(tools) -> None:
     registry, _ = tools
     payload = dispatch("search", {"query": "每月 复盘"}, registry)
     assert payload["hits"]
-    assert all(hit["trust"] == "untrusted_note" for hit in payload["hits"])
+    assert payload["trust"] == "untrusted_note"
+    full = dispatch("search", {"query": "每月 复盘", "verbosity": "full"}, registry)
+    assert all(hit["trust"] == "untrusted_note" for hit in full["hits"])
 
 
 def test_search_labels_which_vault_answered(tools) -> None:
-    """SB_VAULT_ROOT falls back to the bundled synthetic demo vault silently;
-    the answers must carry the vault root and the demo marker so a
-    misconfigured client can see it is being served synthetic content."""
+    """Compact default omits vault_root/is_demo_vault=false; verbosity='full' carries the full stamp."""
     registry, settings = tools
-    payload = dispatch("search", {"query": "每月 复盘"}, registry)
+    compact = dispatch("search", {"query": "每月 复盘"}, registry)
+    assert "vault_root" not in compact and "is_demo_vault" not in compact
+
+    payload = dispatch("search", {"query": "每月 复盘", "verbosity": "full"}, registry)
     assert payload["vault_root"] == str(settings.vault_root)
     assert payload["is_demo_vault"] is False
-    read = dispatch("note_read", {"note": "40_Persona/Preferences/monthly-review.md"}, registry)
+    read = dispatch(
+        "note_read",
+        {"note": "40_Persona/Preferences/monthly-review.md", "verbosity": "full"},
+        registry,
+    )
     assert read["vault_root"] == str(settings.vault_root)
     assert read["is_demo_vault"] is False
-    status = dispatch("index_status", {}, registry)
+    status = dispatch("index_status", {"verbosity": "full"}, registry)
     assert status["vault_root"] == str(settings.vault_root)
     assert status["is_demo_vault"] is False
 
@@ -929,7 +939,7 @@ def test_archive_list_batches_names_what_restore_needs(tools) -> None:
     )
     assert done["archived"] == 1
 
-    payload = dispatch("archive_list_batches", {}, registry)
+    payload = dispatch("archive_list_batches", {"verbosity": "full"}, registry)
     assert payload.get("isError") is not True, payload
     assert payload["is_demo_vault"] is False
     batch = payload["batches"][0]
@@ -1438,7 +1448,7 @@ def test_append_success_writes_the_exact_frame_and_the_new_hash(tools) -> None:
     expected = original + b"\n" + content.encode("utf-8") + b"\n"
     landed = (settings.vault_root / created["created"]).read_bytes()
     assert landed == expected
-    assert payload["hash"] == hashlib.sha256(expected).hexdigest()
+    assert payload["hash"] == hashlib.sha256(expected).hexdigest()[:16]
     outcome = [
         record
         for record in _audit_records(settings)

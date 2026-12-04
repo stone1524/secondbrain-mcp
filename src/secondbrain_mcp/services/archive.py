@@ -32,6 +32,7 @@ from ..core.errors import (
     PathDenied,
     PrivateDenied,
 )
+from ..core.hashing import hash_matches
 from ..core.locking import FileLock, LockConflictError
 from ..core.policy import (
     ARCHIVE_DIRNAME,
@@ -69,9 +70,16 @@ class ArchiveService:
         *,
         dry_run: bool = False,
         category: str = "",
+        verbosity: str = "compact",
     ) -> dict:
         with audited(self.audit, "archive", "(batch)") as outcome:
-            result = self._archive_impl(requests, dry_run=dry_run, category=category, outcome=outcome)
+            result = self._archive_impl(
+                requests,
+                dry_run=dry_run,
+                category=category,
+                outcome=outcome,
+                verbosity=verbosity,
+            )
             return result
 
     def _archive_impl(
@@ -81,6 +89,7 @@ class ArchiveService:
         dry_run: bool,
         category: str,
         outcome: dict,
+        verbosity: str = "compact",
     ) -> dict:
         if not requests:
             raise InvalidArguments("notes[] is required", "Pass at least one note with its hash")
@@ -102,23 +111,25 @@ class ArchiveService:
                 if path.key.startswith(NotePath.fold(f"{self.archive_dirname}/")):
                     raise InvalidArguments("note is already inside the archive area")
                 destination = self._destination(path, category_name)
-                entry = {
-                    "from": path.rel,
-                    "to": destination.relative_to(self.root).as_posix(),
-                    "hash": expected,
-                    "category": category_name,
-                }
-                # Re-verify under no lock but immediately before use; the strict
-                # check happens inside the lock below.
-                if self._digest(path.absolute) != expected:
+                actual_digest = self._digest(path.absolute)
+                # Re-verify immediately before planning; strict check runs inside the lock.
+                if not hash_matches(actual_digest, expected):
                     results.append(
                         {
                             "note": note,
                             "status": "skipped",
-                            "reason": "content changed since it was read",
+                            "reason": "hash_conflict",
                         }
                     )
                     continue
+                entry = {
+                    "from": path.rel,
+                    "to": destination.relative_to(self.root).as_posix(),
+                    # Always store full 64-hex SHA-256 in rollback manifests so restore()
+                    # and external recovery scripts verify full digests regardless of short wire hash.
+                    "hash": actual_digest,
+                    "category": category_name,
+                }
                 if dry_run:
                     results.append(
                         {
@@ -244,13 +255,15 @@ class ArchiveService:
         )
         outcome["batch_id"] = batch_id
         outcome["archived"] = len(moved)
-        return ArchiveResponse(
-            dry_run=False,
-            archived=len(moved),
-            manifest=batch_id,
-            rollback=f"restore(batch_id='{batch_id}')",
-            results=results,
-        ).model_dump(exclude_unset=True)
+        resp_fields: dict = {
+            "dry_run": False,
+            "archived": len(moved),
+            "manifest": batch_id,
+            "results": results,
+        }
+        if verbosity == "full":
+            resp_fields["rollback"] = f"restore(batch_id='{batch_id}')"
+        return ArchiveResponse(**resp_fields).model_dump(exclude_unset=True)
 
     # ---------- restore ----------
 

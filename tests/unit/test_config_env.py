@@ -270,10 +270,13 @@ def test_lazy_embedder_failure_surfaces_degraded_reason_on_search_and_status(
     )
     tools, _ = stdio.build_registry(settings)
 
-    result = stdio.dispatch("search", {"query": "笔记"}, tools)
+    result = stdio.dispatch("search", {"query": "笔记", "verbosity": "full"}, tools)
     assert result["hits"], "must degrade to lexical hits"
     assert result["diagnostics"]["semantic_enabled"] is False
     assert "offline cache miss" in result["degraded_reason"]
+
+    compact = stdio.dispatch("search", {"query": "笔记"}, tools)
+    assert "offline cache miss" in compact["degraded_reason"]
 
     status = stdio.dispatch("index_status", {}, tools)
     assert "offline cache miss" in status["degraded_reason"]
@@ -309,8 +312,10 @@ def test_degraded_embedder_is_visible_in_search_and_status(
         lock_dir=tmp_path / "state" / "locks",
     )
     tools, _ = stdio.build_registry(settings)
-    result = stdio.dispatch("search", {"query": "笔记"}, tools)
+    result = stdio.dispatch("search", {"query": "笔记", "verbosity": "full"}, tools)
     assert result["diagnostics"]["semantic_enabled"] is False
     assert "semantic' extra" in result["degraded_reason"]
+    compact = stdio.dispatch("search", {"query": "笔记"}, tools)
+    assert "semantic' extra" in compact["degraded_reason"]
     status = stdio.dispatch("index_status", {}, tools)
     assert "semantic' extra" in status["degraded_reason"]

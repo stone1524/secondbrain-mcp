@@ -2,7 +2,7 @@
 
 > Local-first personal knowledge base as MCP: Markdown vault + hybrid RAG retrieval + a safety-first gateway with hash locks, audit trail, privacy zones and rollback — so that AI agents can *use* your knowledge base without being able to wreck it.
 
-> 状态：✅ **v0.3.1** —— 14 个工具 · 单元+对抗+e2e 门禁全绿（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
+> 状态：✅ **v0.4.0** —— 15 个工具（AI-First 默认紧凑协议） · 单元+对抗+e2e 门禁全绿（含真实 stdio 协议端到端）· CI 门禁全过（semantic 门在 CI 口径外，见评测） ｜ License: MIT
 
 ## 为什么做这个
 
@@ -17,8 +17,11 @@
 
 ## 功能
 
-- [x] MCP server：14 个窄工具（read / list / search / index / review / create / append / patch / meta / move / archive / restore / archive_list_batches），全工具 Pydantic `outputSchema` 强契约
-- [x] AI 提效一步到位：`search(include_content=true)` 一步检索+取证；`note_read(section=..., notes=[...], include_links=true, outline_only=true)` 按节切片、批量多篇读取、双链图谱与标题树探针；`note_patch(operations=[...])` 批量原子补丁
+- [x] MCP server：15 个窄工具（新增 `vault_context` L0 启动快照），全工具 Pydantic `outputSchema` 强契约，默认 `verbosity="compact"` 零散文、16 位短哈希锁与单步 `note_patch`（`verbosity="full"` 按需展开完整信封）
+- [x] AI 提效一步到位：`vault_context(known_etag=...)` 一次拿齐画像+活跃目录+待审计数；`search(content_mode="matched_sections")` 精准按命中章节取证；`note_create(target_dir=..., meta=..., tags=..., links=..., supersedes=...)` 一步结构化落库；`note_read(known_hash=..., fields=..., section=..., notes=[...], outline_only=true)` 跳读/字段筛选/无重复批量读取
+- [x] 图谱与替代链（Schema v5）：SQLite 归一化 `edges(src, dst, dst_key, rel)` 索引提供 O(1) 反链与 `supersedes` 替代链自动过滤，默认检索自动屏蔽已推翻旧结论
+- [x] 归档隔离与外部写感知：`98_Archive/Auto` 自动回收桩归入 `GENERATED/SKIP` 永不污染 BM25，`98_Archive/Review|Superseded` 享完整混合向量检索；目录级 `dir_watermark` 水位线毫秒级感知外部写盘
+- [x] 单一核心运维：`secondbrain cleanup` 收编客观类自动归档与残留候选生成，统一共享 `core/policy.py` 与原子回滚清单
 - [x] 写后毫秒级增量：单文件写只做路径级脏标记，下一次 search 在锁下仅重建变更文件（`rebuild_paths`），不再全库扫描
 - [x] 结构化与图谱检索：SQLite `document_meta` 索引支撑 `tags` / `status` / `note_type` / 日期范围 / `links_to`（`[[wikilinks]]` 反向链接）过滤与 `note_list(tag=..., include_tags=true)` 标签聚合，全部 0 磁盘扫描、同代缓存
 - [x] 混合检索：BM25 倒排 + 向量余弦 + RRF 融合，两道防噪门禁

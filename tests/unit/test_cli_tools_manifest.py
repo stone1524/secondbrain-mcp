@@ -14,7 +14,7 @@ from pathlib import Path
 
 from secondbrain_mcp.adapters import cli
 
-EXPECTED_TOOL_COUNT = 14
+EXPECTED_TOOL_COUNT = 15
 
 
 def _vault(tmp_path: Path) -> Path:

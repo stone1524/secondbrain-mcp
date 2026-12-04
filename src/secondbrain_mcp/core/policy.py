@@ -68,6 +68,7 @@ def _normalize(rel: str) -> str:
 _RULES: tuple[tuple[re.Pattern[str], Zone], ...] = (
     (re.compile(r"(?:^|/)95_private(?:/|$)"), Zone.PRIVATE),
     (re.compile(r"(?:^|/)\.obsidian(?:/|$)"), Zone.PRIVATE),
+    (re.compile(rf"^{re.escape(ARCHIVE_DIRNAME_KEY)}/auto(?:/|$)"), Zone.GENERATED),
     (re.compile(rf"^{re.escape(ARCHIVE_DIRNAME_KEY)}(?:/|$)"), Zone.ARCHIVE),
     (re.compile(r"^90_agent(?:/|$)"), Zone.AUXILIARY),
     (re.compile(r"^30_resources/fileindex/auto-knowledge-index\.md$"), Zone.GENERATED),

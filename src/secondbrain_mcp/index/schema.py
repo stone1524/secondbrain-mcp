@@ -38,7 +38,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 
 def connect(db_path: Path | str) -> sqlite3.Connection:
@@ -72,6 +72,7 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
         connection.executescript(
             """
             DROP TABLE IF EXISTS postings; DROP TABLE IF EXISTS document_meta;
+            DROP TABLE IF EXISTS edges;
             DROP TABLE IF EXISTS embeddings;
             DROP TABLE IF EXISTS chunks;
             DROP TABLE IF EXISTS documents;
@@ -146,6 +147,15 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
         );
         CREATE INDEX IF NOT EXISTS idx_document_meta_status ON document_meta(status);
         CREATE INDEX IF NOT EXISTS idx_document_meta_type ON document_meta(note_type);
+
+        CREATE TABLE IF NOT EXISTS edges (
+            src TEXT NOT NULL,
+            dst TEXT NOT NULL,
+            dst_key TEXT NOT NULL,
+            rel TEXT NOT NULL DEFAULT 'wikilink'
+        );
+        CREATE INDEX IF NOT EXISTS idx_edges_dst_key ON edges(dst_key, rel);
+        CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src, rel);
         """
     )
     stored = get_meta(connection, "schema_version")
@@ -164,7 +174,16 @@ def initialize(db_path: Path | str, *, force: bool = False) -> sqlite3.Connectio
 
 
 _CORE_TABLES = frozenset(
-    {"meta", "documents", "chunks", "postings", "embeddings", "model_meta", "document_meta"}
+    {
+        "meta",
+        "documents",
+        "chunks",
+        "postings",
+        "embeddings",
+        "model_meta",
+        "document_meta",
+        "edges",
+    }
 )
 
 

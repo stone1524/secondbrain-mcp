@@ -32,6 +32,7 @@ from .responses import (
     SearchDiagnostics,
     SearchHit,
     SearchResponse,
+    VaultContextResponse,
     VaultScope,
 )
 
@@ -61,5 +62,6 @@ __all__ = [
     "SearchDiagnostics",
     "SearchHit",
     "SearchResponse",
+    "VaultContextResponse",
     "VaultScope",
 ]

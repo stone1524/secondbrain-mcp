@@ -235,6 +235,10 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
     """
     properties = spec.input_schema.get("properties", {})
     required = set(spec.input_schema.get("required", []))
+    ordered_properties = [
+        *(item for item in properties.items() if item[0] in required),
+        *(item for item in properties.items() if item[0] not in required),
+    ]
     parameters = [
         inspect.Parameter(
             argument,
@@ -242,7 +246,7 @@ def _register(server, name: str, spec: ToolSpec) -> dict:
             default=inspect.Parameter.empty if argument in required else None,
             annotation=_annotation_for(schema),
         )
-        for argument, schema in properties.items()
+        for argument, schema in ordered_properties
     ]
     signature = inspect.Signature(
         parameters,

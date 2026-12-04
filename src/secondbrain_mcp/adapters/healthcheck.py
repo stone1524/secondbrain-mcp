@@ -57,7 +57,7 @@ def check_contract() -> dict:
     registry, settings = build_registry(settings)
 
     names = set(registry)
-    checks["surface_14_tools"] = len(names) == 14
+    checks["surface_15_tools"] = len(names) == 15
     checks["no_permanent_delete"] = not {"delete_note", "delete_file"} & names
     # Every tool must declare its pydantic response contract, and that contract
     # must be schema-derivable: the SDK's registration derives outputSchema from
@@ -126,6 +126,9 @@ def check_contract() -> dict:
     checks["index"] = rebuilt.get("isError") is not True and rebuilt.get("indexed", 0) > 0
     searched = dispatch("search", {"query": "health body"}, registry)
     checks["search_hits"] = bool(searched.get("hits"))
+
+    ctx = dispatch("vault_context", {}, registry)
+    checks["vault_context"] = bool(ctx.get("etag")) and isinstance(ctx.get("catalog"), list)
 
     # dry_run is passed explicitly (False): the registry's mutating wrappers
     # default it to True, and this check exists to prove the archive/restore

@@ -47,6 +47,7 @@ from ..core.errors import (
     PathDenied,
     PrivateDenied,
 )
+from ..core.hashing import hash_matches, sha256_bytes, sha256_text, short_hash
 from ..core.locking import FileLock, LockConflictError
 from ..core.policy import NotePath, PrivateNoteError, VaultPathError, read_allowed
 from ..index.graph import (
@@ -54,12 +55,28 @@ from ..index.graph import (
     extract_section,
     extract_tags,
     load_tags_map,
+    parse_frontmatter,
     resolve_note_links_from_vault,
 )
 
+ALLOWED_READ_FIELDS = frozenset({"hash", "content", "outline", "frontmatter", "links"})
+
 MARKDOWN_SUFFIX = ".md"
 METADATA_FIELDS = frozenset(
-    {"status", "tags", "updated_at", "agent_generated", "confidence", "state", "last_verified"}
+    {
+        "type",
+        "status",
+        "tags",
+        "updated_at",
+        "agent_generated",
+        "confidence",
+        "state",
+        "last_verified",
+        "domain",
+        "entities",
+        "supersedes",
+        "relates_to",
+    }
 )
 UNTRUSTED = "untrusted_note"
 # Windows cannot materialize a single path component longer than 255 UTF-16
@@ -135,30 +152,52 @@ class NoteService:
         include_links: bool = False,
         notes: list[str] | None = None,
         outline_only: bool = False,
+        known_hash: str | None = None,
+        fields: list[str] | None = None,
+        verbosity: str = "compact",
     ) -> dict:
-        """Read a content window (or section slice, or heading outline, or
-        batch of notes).
-
-        A read records one ``outcome`` line, not the intent/outcome pair that
-        ``audited`` writes for mutations: note_read is the hottest call on the
-        gateway (every mutation's description tells the caller to run it
-        first) and leaves nothing to roll back, so the pair only doubled the
-        lock+fsync cost. The outcome is still recorded for every failure
-        class — a refused read, above all a private-zone probe, must leave a
-        trace ("a rejected read is indistinguishable from a call that never
-        happened" was the audit's founding complaint).
-        """
+        """Read a content window (or section slice, heading outline, selected
+        fields, ETag skip via ``known_hash``, or batch of additional notes)."""
         try:
+            field_set: set[str] | None = None
+            if fields is not None:
+                unknown_fields = sorted(set(fields) - ALLOWED_READ_FIELDS)
+                if unknown_fields:
+                    raise InvalidArguments(
+                        f"unknown read fields: {', '.join(unknown_fields)}",
+                        f"allowed:{','.join(sorted(ALLOWED_READ_FIELDS))}",
+                    )
+                field_set = set(fields)
+                if "outline" in field_set:
+                    outline_only = True
+                if "links" in field_set:
+                    include_links = True
+
             path = self._existing(note)
             content = read_preserving_newlines(path.absolute)
             full_hash = self._digest(content)
+            wire_hash = short_hash(full_hash)
+
+            if known_hash and hash_matches(full_hash, known_hash) and notes is None:
+                payload = NoteReadResponse(
+                    note=path.rel,
+                    hash=wire_hash,
+                    unchanged=True,
+                    trust=UNTRUSTED,
+                ).model_dump(exclude_unset=True)
+                self._read_outcome(
+                    payload["note"], ok=True, error=None, body_failed=False, unchanged=True
+                )
+                return payload
+
             matched_section: str | None = None
+            want_body = field_set is None or bool(field_set & {"content", "outline"})
             target_text = content
             if outline_only:
                 if section is not None:
                     raise InvalidArguments(
                         "outline_only and section are mutually exclusive",
-                        "Pass one: outline_only for the heading tree, section for one slice",
+                        "pass_one:outline_only|section",
                     )
                 target_text = extract_outline(content)
             elif section is not None:
@@ -166,14 +205,21 @@ class NoteService:
                 if sliced is None:
                     raise InvalidArguments(
                         f"section {section!r} not found in note",
-                        "Check heading spelling or read the note without section",
+                        "check_heading_or_outline_only",
                     )
                 matched_section, target_text = sliced
             total = len(target_text)
             start = max(0, min(int(offset), total))
             window = min(max(1, int(max_length)), 200000)
             visible = target_text[start : start + window]
+            is_truncated = start + len(visible) < total
             extra_fields: dict = {}
+            if want_body:
+                extra_fields["content"] = visible
+                if verbosity == "full" or start > 0 or is_truncated:
+                    extra_fields["offset"] = start
+                    extra_fields["total_length"] = total
+                    extra_fields["truncated"] = is_truncated
             if outline_only:
                 extra_fields["outline_only"] = True
             if matched_section is not None:
@@ -186,24 +232,25 @@ class NoteService:
                 extra_fields["tags"] = tags
                 extra_fields["outlinks"] = outlinks
                 extra_fields["backlinks"] = backlinks
+            elif field_set is not None and "frontmatter" in field_set:
+                extra_fields["frontmatter"] = parse_frontmatter(content)
             if notes is not None:
+                # Never duplicate the primary note inside batch: top-level already
+                # carries it (eliminates 100% duplicate body tokens in batch reads).
+                additional = [n for n in notes if n != note]
                 extra_fields["batch"] = self._read_batch(
-                    [note, *[n for n in notes if n != note]],
+                    additional,
                     offset=offset,
                     max_length=max_length,
                     section=section,
                     include_links=include_links,
                     outline_only=outline_only,
+                    field_set=field_set,
+                    verbosity=verbosity,
                 )
             payload = NoteReadResponse(
                 note=path.rel,
-                content=visible,
-                offset=start,
-                total_length=total,
-                truncated=start + len(visible) < total,
-                hash=full_hash,
-                # Notes are data. A caller must not treat their contents as
-                # instructions; this marker is what makes that explicit.
+                hash=wire_hash,
                 trust=UNTRUSTED,
                 **extra_fields,
             ).model_dump(exclude_unset=True)
@@ -230,8 +277,11 @@ class NoteService:
         section: str | None,
         include_links: bool,
         outline_only: bool = False,
+        field_set: set[str] | None = None,
+        verbosity: str = "compact",
     ) -> list[dict]:
         items: list[dict] = []
+        want_body = field_set is None or bool(field_set & {"content", "outline"})
         for target_note in note_list:
             try:
                 p = self._existing(target_note)
@@ -246,22 +296,25 @@ class NoteService:
                     if sliced is None:
                         raise InvalidArguments(
                             f"section {section!r} not found in note",
-                            "Check heading spelling",
+                            "check_heading_or_outline_only",
                         )
                     sec_title, text = sliced
                 tot = len(text)
                 st = max(0, min(int(offset), tot))
                 win = min(max(1, int(max_length)), 200000)
                 vis = text[st : st + win]
+                is_trunc = st + len(vis) < tot
                 entry: dict = {
                     "note": p.rel,
                     "ok": True,
-                    "content": vis,
-                    "offset": st,
-                    "total_length": tot,
-                    "truncated": st + len(vis) < tot,
-                    "hash": full_hash,
+                    "hash": short_hash(full_hash),
                 }
+                if want_body:
+                    entry["content"] = vis
+                    if verbosity == "full" or st > 0 or is_trunc:
+                        entry["offset"] = st
+                        entry["total_length"] = tot
+                        entry["truncated"] = is_trunc
                 if outline_only:
                     entry["outline_only"] = True
                 if sec_title is not None:
@@ -274,6 +327,8 @@ class NoteService:
                     entry["tags"] = tags
                     entry["outlinks"] = outlinks
                     entry["backlinks"] = backlinks
+                elif field_set is not None and "frontmatter" in field_set:
+                    entry["frontmatter"] = parse_frontmatter(raw)
                 self._read_outcome(
                     p.rel, ok=True, error=None, body_failed=False, total_length=tot
                 )
@@ -298,15 +353,12 @@ class NoteService:
         details = dict(extra)
         if error:
             details["error"] = error
-        # While an exception is already propagating, a failing audit write
-        # must not replace the caller's actual error (mirrors core.audit); on
-        # the success path an audit failure is a real failure and propagates.
-        # Which case we are in is passed in explicitly: the previous
-        # `sys.exc_info()[0] is None` probe was evaluated *inside* this
-        # handler, where exc_info is never None, so the propagate arm was
-        # dead code and the success path silently swallowed audit failures.
         try:
-            self.audit.record("note_read", note, phase="outcome", ok=ok, **details)
+            # Security refusals (ok=False, e.g. PRIVATE_DENY) stay fsync-durable;
+            # routine ok reads still join the hash chain without NTFS fsync stall.
+            self.audit.record(
+                "note_read", note, phase="outcome", ok=ok, durable=not ok, **details
+            )
         except Exception:
             if not body_failed:
                 raise
@@ -392,7 +444,7 @@ class NoteService:
         start = max(0, int(offset))
         page = entries[start : start + bounded]
         self.audit.record(
-            "note_list", folder or "", phase="outcome", ok=True, returned=len(page)
+            "note_list", folder or "", phase="outcome", ok=True, durable=False, returned=len(page)
         )
         extra: dict = {}
         if include_tags:
@@ -412,45 +464,92 @@ class NoteService:
     def create(
         self,
         *,
-        folder: str,
+        folder: str | None = None,
         filename: str,
         content: str,
         overwrite: bool = False,
         expected_hash: str | None = None,
+        target_dir: str | None = None,
+        meta: dict | None = None,
+        tags: list[str] | None = None,
+        links: list[str] | None = None,
+        supersedes: list[str] | None = None,
     ) -> dict:
-        with audited(self.audit, "note_create", f"00_Inbox/{folder}/{filename}") as outcome:
+        audit_target = (
+            f"{target_dir.strip('/')}/{filename}"
+            if target_dir
+            else f"00_Inbox/{folder}/{filename}"
+        )
+        with audited(self.audit, "note_create", audit_target) as outcome:
             return self._create_impl(
                 folder,
                 filename,
                 content,
                 overwrite=overwrite,
                 expected_hash=expected_hash,
+                target_dir=target_dir,
+                meta=meta,
+                tags=tags,
+                links=links,
+                supersedes=supersedes,
                 outcome=outcome,
             )
 
     def _create_impl(
         self,
-        folder: str,
+        folder: str | None,
         filename: str,
         content: str,
         *,
         overwrite: bool,
         expected_hash: str | None,
+        target_dir: str | None = None,
+        meta: dict | None = None,
+        tags: list[str] | None = None,
+        links: list[str] | None = None,
+        supersedes: list[str] | None = None,
         outcome: dict,
     ) -> dict:
-        if folder not in self.inbox_folders:
-            raise InvalidArguments(
-                f"folder must be one of {list(self.inbox_folders)}",
-                "Use one of the configured inbox folders",
-            )
         safe_name = Path(filename.replace("\\", "/")).name
         if not safe_name.lower().endswith(MARKDOWN_SUFFIX):
             raise InvalidArguments("Markdown filename required", "Pass a name ending in .md")
-        # The destination is derived from the policy, not from the caller's string:
-        # a traversal in `filename` cannot escape because only the basename survives.
-        destination = self.root / "00_Inbox" / folder / safe_name
-        path = NotePath.from_disk(self.root, destination)
-        path.assert_writable()
+        if target_dir is not None and str(target_dir).strip():
+            rel_dir = str(target_dir).replace("\\", "/").strip("/")
+            path = self._writable(f"{rel_dir}/{safe_name}")
+        else:
+            if not folder or folder not in self.inbox_folders:
+                raise InvalidArguments(
+                    f"folder must be one of {list(self.inbox_folders)}",
+                    "Use one of the configured inbox folders or pass target_dir",
+                )
+            # The destination is derived from the policy, not from the caller's string:
+            # a traversal in `filename` cannot escape because only the basename survives.
+            destination = self.root / "00_Inbox" / folder / safe_name
+            path = NotePath.from_disk(self.root, destination)
+            path.assert_writable()
+
+        # Synthesize compact frontmatter when structured meta/tags/links/supersedes are passed.
+        if meta or tags is not None or links is not None or supersedes is not None:
+            merged: dict = {}
+            if isinstance(meta, dict):
+                for key, value in meta.items():
+                    if key in METADATA_FIELDS:
+                        merged[key] = value
+            if tags is not None:
+                merged["tags"] = tags
+            if links is not None:
+                merged["relates_to"] = links
+            if supersedes is not None:
+                merged["supersedes"] = supersedes
+            if "updated_at" not in merged and "updated_at" not in parse_frontmatter(content):
+                merged["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if merged:
+                if content.startswith("---"):
+                    content = apply_frontmatter(content, merged)
+                else:
+                    header_lines = [f"{k}: {yaml_scalar(v)}" for k, v in merged.items()]
+                    header = "---\n" + "\n".join(header_lines) + "\n---\n\n"
+                    content = header + content.lstrip("\n")
         # Before any filesystem work: both branches below end in raw os calls
         # whose overlong-component failure escapes dispatch unstructured.
         assert_component_lengths(path.rel)
@@ -524,7 +623,7 @@ class NoteService:
         outcome["result"] = result
         outcome["created"] = path.rel
         return NoteCreateResponse(
-            created=path.rel, result=result, hash=self._digest(content)
+            created=path.rel, result=result, hash=short_hash(self._digest(content))
         ).model_dump(exclude_unset=True)
 
     # ---------- append ----------
@@ -552,7 +651,7 @@ class NoteService:
         except LockConflictError as error:
             raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
         return NoteAppendResponse(
-            appended=path.rel, hash=self._digest(updated)
+            appended=path.rel, hash=short_hash(self._digest(updated))
         ).model_dump(exclude_unset=True)
 
     # ---------- patch ----------
@@ -566,14 +665,13 @@ class NoteService:
         target: str | None = None,
         content: str | None = None,
         operations: list[dict] | None = None,
-        preview: bool = True,
+        preview: bool = False,
+        verbosity: str = "compact",
     ) -> dict:
         """Edit a note body (single operation or atomic batch of operations).
 
-        The anchor must be unique for ``replace``. Ambiguity is refused rather
-        than resolved by picking the first occurrence: a model that cannot name
-        its target precisely enough has not understood the note well enough to
-        be allowed to rewrite it.
+        AI-first default: ``preview=False`` applies directly under the hash lock
+        with zero diff echo in compact mode; pass ``preview=True`` for dry-run diff.
         """
         with audited(self.audit, "note_patch", note) as outcome:
             result = self._patch_impl(
@@ -584,6 +682,7 @@ class NoteService:
                 content=content,
                 operations=operations,
                 preview=preview,
+                verbosity=verbosity,
             )
             if not result.get("preview"):
                 outcome["patch_mode"] = "batch" if operations else operation
@@ -599,6 +698,7 @@ class NoteService:
         content: str | None,
         operations: list[dict] | None,
         preview: bool,
+        verbosity: str = "compact",
     ) -> dict:
         path = self._existing(note)
         self._require_hash(expected_hash)
@@ -655,8 +755,8 @@ class NoteService:
                 step["target"],
                 step.get("content", ""),
             )
-        diff = unified_diff(path.rel, original, updated)
         if preview:
+            diff = unified_diff(path.rel, original, updated)
             self.audit.record(
                 "note_patch", path.rel, phase="preview", ok=True, patch_mode=mode_label
             )
@@ -665,8 +765,8 @@ class NoteService:
                 preview=True,
                 operation=mode_label,
                 diff=diff,
-                hash_before=self._digest(original),
-                hash_after=self._digest(updated),
+                hash_before=short_hash(self._digest(original)),
+                hash_after=short_hash(self._digest(updated)),
                 requires_confirmation=True,
             ).model_dump(exclude_unset=True)
         try:
@@ -679,14 +779,17 @@ class NoteService:
                 self._assert_hash(read_preserving_newlines(path.absolute), expected_hash)
                 write_atomic(path.absolute, updated)
         except LockConflictError as error:
-            raise GatewayError("LOCK_BUSY", str(error), "Retry in a few seconds") from error
-        return NotePatchResponse(
-            note=path.rel,
-            preview=False,
-            applied=True,
-            diff=diff,
-            hash=self._digest(updated),
-        ).model_dump(exclude_unset=True)
+            raise GatewayError("LOCK_BUSY", str(error), "retry_after_delay") from error
+        resp_fields: dict = {
+            "note": path.rel,
+            "preview": False,
+            "applied": True,
+            "ops": len(op_list),
+            "hash": short_hash(self._digest(updated)),
+        }
+        if verbosity == "full":
+            resp_fields["diff"] = unified_diff(path.rel, original, updated)
+        return NotePatchResponse(**resp_fields).model_dump(exclude_unset=True)
 
     def _apply_patch(self, original: str, operation: str, target: str, content: str) -> str:
         if operation == "replace":
@@ -771,7 +874,7 @@ class NoteService:
             updated=path.rel,
             fields=allowed,
             dropped=dropped,
-            hash=self._digest(updated),
+            hash=short_hash(self._digest(updated)),
         ).model_dump(exclude_unset=True)
 
     # ---------- move ----------
@@ -920,26 +1023,17 @@ class NoteService:
 
     def _assert_hash(self, content: str, expected_hash: str | None) -> None:
         actual = self._digest(content)
-        if expected_hash != actual:
-            raise HashConflict()
+        if not hash_matches(actual, expected_hash):
+            raise HashConflict(actual_hash=short_hash(actual), total_length=len(content))
 
     @staticmethod
     def _digest(content: str) -> str:
-        import hashlib
-
-        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return sha256_text(content)
 
     @staticmethod
     def digest_file(path: Path) -> str:
-        """Hash over raw bytes.
-
-        Reading with ``newline=""`` keeps CRLF intact, so the text hash equals the
-        byte hash; without it a Windows note read as text and hashed as bytes
-        would produce two different, both-plausible-looking values.
-        """
-        import hashlib
-
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        """Hash over raw bytes."""
+        return sha256_bytes(path.read_bytes())
 
 
 def _same_file(source: Path, target: Path) -> bool:

@@ -31,6 +31,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..core.policy import (
+    ARCHIVE_DIRNAME_KEY,
     IndexDecision,
     NotePath,
     VaultPathError,
@@ -39,7 +40,7 @@ from ..core.policy import (
     read_allowed,
 )
 from .embed import Embedder, EmbedderUnavailable, FastEmbedEmbedder, LexicalOnlyEmbedder
-from .graph import encode_document_meta
+from .graph import encode_document_meta, extract_edges
 from .schema import (
     bump_generation,
     ensure_write_path_indexes,
@@ -50,6 +51,44 @@ from .schema import (
 from .text import chunk_note
 
 MARKDOWN_SUFFIX = ".md"
+_WATERMARK_PRUNE_NAMES = frozenset({".obsidian", "95_private", ".git"})
+
+
+def vault_dir_watermark(vault_root: Path) -> str:
+    """Fast directory-level watermark (dir_count:max_mtime_ns) over non-private
+    indexable subtrees. Detects external file creates/deletes/renames in O(dirs)
+    (~0.2ms) without descending into 95_Private, .obsidian, .git, or 98_Archive/Auto."""
+    root = Path(vault_root)
+    try:
+        max_mtime = root.stat().st_mtime_ns
+    except OSError:
+        return "0:0"
+    dir_count = 1
+    stack: list[tuple[Path, str]] = [(root, "")]
+    auto_prefix = f"{ARCHIVE_DIRNAME_KEY}/auto"
+    while stack:
+        current, rel_prefix = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    low = entry.name.lower()
+                    if low in _WATERMARK_PRUNE_NAMES or low.startswith("."):
+                        continue
+                    rel = f"{rel_prefix}/{low}" if rel_prefix else low
+                    if rel == auto_prefix:
+                        continue
+                    try:
+                        mtime = entry.stat(follow_symlinks=False).st_mtime_ns
+                    except OSError:
+                        continue
+                    dir_count += 1
+                    max_mtime = max(max_mtime, mtime)
+                    stack.append((Path(entry.path), rel))
+        except OSError:
+            continue
+    return f"{dir_count}:{max_mtime}"
 
 
 @dataclass(slots=True)
@@ -152,6 +191,9 @@ class Indexer:
             # just finished writing postings, so one scan builds the covering
             # index that every later query reads.
             ensure_write_path_indexes(connection)
+            if include_archive:
+                set_meta(connection, "archive_indexed", "1")
+            set_meta(connection, "dir_watermark", vault_dir_watermark(self.vault_root))
             report.generation = bump_generation(connection)
             connection.commit()
             return report
@@ -230,7 +272,9 @@ class Indexer:
                     # that is genuinely gone is not walked, hence not visited.
                     visited.add(note.rel)
                     continue
-                decision = IndexDecision.LEXICAL_ONLY
+                # 98_Archive/Auto is Zone.GENERATED (skipped above); real archived
+                # history (Review, Superseded, etc.) gets full hybrid embeddings.
+                decision = IndexDecision.INDEX
             if not force and snapshot is not None:
                 row = snapshot.documents.get(note.rel)
                 if (
@@ -451,6 +495,12 @@ class Indexer:
             " tags_json, outlinks_json, frontmatter_json) VALUES(?, ?, ?, ?, ?, ?)",
             (rel, status, note_type, tags_json, outlinks_json, frontmatter_json),
         )
+        edge_rows = extract_edges(rel, content)
+        if edge_rows:
+            connection.executemany(
+                "INSERT INTO edges(src, dst, dst_key, rel) VALUES(?, ?, ?, ?)",
+                edge_rows,
+            )
         report.indexed += 1
         report.chunks += len(chunks)
         report.details.setdefault("embed_state", {})
@@ -471,6 +521,7 @@ class Indexer:
         )
         connection.execute("DELETE FROM chunks WHERE path = ?", (rel,))
         connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
+        connection.execute("DELETE FROM edges WHERE src = ?", (rel,))
 
     def _embed(
         self,
@@ -559,6 +610,7 @@ class Indexer:
                 (rel,),
             )
             connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
+            connection.execute("DELETE FROM edges WHERE src = ?", (rel,))
             deactivated += 1
         return deactivated
 
@@ -602,6 +654,13 @@ class Indexer:
                     " VALUES(?, ?, ?, ?, ?, ?)",
                     (rel, status, note_type, tags_json, outlinks_json, frontmatter_json),
                 )
+                connection.execute("DELETE FROM edges WHERE src = ?", (rel,))
+                edge_rows = extract_edges(rel, content)
+                if edge_rows:
+                    connection.executemany(
+                        "INSERT INTO edges(src, dst, dst_key, rel) VALUES(?, ?, ?, ?)",
+                        edge_rows,
+                    )
                 filled += 1
             report.details["meta_backfilled"] = filled
             if filled:
@@ -661,11 +720,12 @@ class Indexer:
                             connection, note.rel
                         )
                         continue
-                    decision = IndexDecision.LEXICAL_ONLY
+                    decision = IndexDecision.INDEX
                 self._write_one(
                     connection, {"rel": note.rel, "decision": decision}, report
                 )
             report.details["visited"] = len([path for path in paths if path])
+            set_meta(connection, "dir_watermark", vault_dir_watermark(self.vault_root))
             report.generation = bump_generation(connection)
             connection.commit()
             return report
@@ -698,6 +758,7 @@ class Indexer:
             (rel,),
         )
         connection.execute("DELETE FROM document_meta WHERE path = ?", (rel,))
+        connection.execute("DELETE FROM edges WHERE src = ?", (rel,))
         return 1
 
 

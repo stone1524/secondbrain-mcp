@@ -115,11 +115,13 @@ def test_note_read_batch_reads_multiple_notes_and_isolates_private_errors(tools)
         registry,
     )
     NoteReadResponse.model_validate(res)
+    assert res["note"] == "10_Notes/target.md"
+    assert res["backlinks"] == ["20_Areas/caller.md"]
     batch = res["batch"]
-    assert len(batch) == 4
+    # Top-level carries primary note; batch holds ONLY the 3 additional notes (zero duplication).
+    assert len(batch) == 3
     by_note = {item["note"]: item for item in batch}
-    assert by_note["10_Notes/target.md"]["ok"] is True
-    assert by_note["10_Notes/target.md"]["backlinks"] == ["20_Areas/caller.md"]
+    assert "10_Notes/target.md" not in by_note
     assert by_note["20_Areas/caller.md"]["ok"] is True
     assert by_note["20_Areas/caller.md"]["outlinks"] == ["target"]
     assert by_note["95_Private/secret.md"]["ok"] is False
@@ -297,7 +299,7 @@ def test_include_content_with_filters_reuses_the_searcher_meta_cache(
     monkeypatch.setattr(schema_mod, "connect", counting_connect)
     result = dispatch(
         "search",
-        {"query": "阶段门", "tags": ["core"], "include_content": True},
+        {"query": "阶段门", "tags": ["core"], "include_content": True, "verbosity": "full"},
         registry,
     )
     assert result.get("isError") is not True, result

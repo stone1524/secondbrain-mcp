@@ -796,4 +796,5 @@ def test_e_digest_file_hashes_raw_bytes(tmp_path: Path) -> None:
 
     file = settings.vault_root / created["created"]
 
-    assert NoteService.digest_file(file) == created["hash"], created
+    assert NoteService.digest_file(file).startswith(created["hash"]), created
+    assert len(created["hash"]) == 16
