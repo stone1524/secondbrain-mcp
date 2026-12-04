@@ -5,14 +5,43 @@ build-backend = "hatchling.build"
 [project]
 name = "secondbrain-mcp"
 version = "0.4.0"
-description = "Local-first Markdown knowledge base with a safety-first MCP gateway: hash-locked writes, no-delete archiving, privacy zones, hybrid retrieval."
+description = "Safety-first, AI-native MCP server giving AI agents token-efficient read/write long-term memory over your local Obsidian Markdown vault (hash-locked writes, zero-delete rollback archiving, 4-layer privacy hard-deny, local SQLite hybrid RAG + supersession graph)."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "stone1524" }]
 requires-python = ">=3.10"
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "obsidian",
+    "second-brain",
+    "ai-agent",
+    "agent-memory",
+    "rag",
+    "sqlite",
+    "markdown",
+    "knowledge-base",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Text Processing :: Indexing",
+]
 dependencies = [
     "mcp>=2,<3",
 ]
+
+[project.urls]
+Homepage = "https://github.com/stone1524/secondbrain-mcp"
+Repository = "https://github.com/stone1524/secondbrain-mcp"
+Issues = "https://github.com/stone1524/secondbrain-mcp/issues"
+Documentation = "https://github.com/stone1524/secondbrain-mcp/tree/main/docs"
 
 [project.optional-dependencies]
 semantic = [

@@ -15,6 +15,7 @@ from secondbrain_mcp.index.searcher import Searcher
 REPO = Path(__file__).resolve().parents[2]
 ARCHITECTURE = REPO / "docs" / "architecture.md"
 README = REPO / "README.md"
+README_ZH = REPO / "README.zh-CN.md"
 SCHEMA = REPO / "src" / "secondbrain_mcp" / "index" / "schema.py"
 SEARCHER = REPO / "src" / "secondbrain_mcp" / "index" / "searcher.py"
 
@@ -107,9 +108,13 @@ def test_stub_penalty_out_of_semantic_gates_section():
 
 
 def test_readme_avoids_hardcoded_test_count():
-    """README 状态行应使用门禁口径而非随用例增长漂移的硬编码数字。"""
-    readme = _read(README)
-    assert "175" not in readme
-    status_line = readme.splitlines()[4]
-    assert not re.search(r"\d+\+?\s*个测试", status_line)
-    assert "单元" in status_line and "e2e" in status_line
+    """README.md 与 README.zh-CN.md 均不得硬编码会随用例数漂移的测试数字，且须互相链接。"""
+    for path in (README, README_ZH):
+        text = _read(path)
+        assert "175" not in text, f"{path.name} 仍含历史漂移数字 175"
+        head = "\n".join(text.splitlines()[:20])
+        assert not re.search(r"\d+\+?\s*(?:个测试|tests\b)", head, re.IGNORECASE), (
+            f"{path.name} 头部不应硬编码会漂移的测试数字"
+        )
+    assert "README.zh-CN.md" in _read(README)
+    assert "README.md" in _read(README_ZH)
