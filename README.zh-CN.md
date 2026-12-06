@@ -4,7 +4,7 @@
 
 **让 AI Agent 安全、省 Token、长期读写你的本地 Obsidian 知识库。**
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/secondbrain-mcp)
+[![Version](https://img.shields.io/badge/version-v0.4.1-blue.svg)](https://github.com/stone1524/secondbrain-mcp)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-15_Tools_%2B_outputSchema-00A86B.svg)](https://modelcontextprotocol.io/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -18,11 +18,30 @@
 ---
 
 > [!IMPORTANT]
-> **新一代继任项目已发布（`stone1524/memory`）**：如果你追求**极致 AI 效率**、彻底告别 Markdown 文件系统同步税，欢迎迁移至全新跨平台 Rust 单二进制记忆内核 **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)**（`<3ms` 本地热守护进程、4 个深模块原语立省 86% 工具定义 Token、支持 MCP stdio/Streamable HTTP/OpenAPI/CLI 全生态接入与 `zstd + ChaCha20-Poly1305` 端到端加密快照；执行 `memory import-vault <你的库>` 即可一键净身迁移活跃笔记并硬性跳过 `95_Private`）。本 Python 仓库转入维护模式，继续服务需要双向手改 Obsidian `.md` 文件的用户。
+> **终版归档说明（`v0.4.1`）——已全面收敛至 [`stone1524/memory`](https://github.com/stone1524/memory)（`v0.5.0+`）**：本仓库已完成 Docker 容器化打包、444 项自动化测试与 20/20 契约探针收尾并**作为参考实现归档**。后续原子记忆与多节长文能力已统一演进至跨平台单二进制 Rust 记忆内核 **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)**（`<3ms` 本地热守护进程、原生 H2 分节图谱与一跳 `toc` 目录、z-score 自动校准 `bge-small-zh-v1.5`、封存 `private:*` 隔离与 4 个紧凑 MCP 原语）。
+>
+> **3 条命令平滑迁移至 `memory`（`v0.5.0+`）**：
+> ```bash
+> memory import-vault /path/to/ObsidianVault               # 迁移活跃笔记为 H2 分节长文（硬跳过 95_Private 与 98_Archive）
+> memory import-private /path/to/ObsidianVault/95_Private  # 可选：由用户亲手导入仅本地封存的 private:* 作用域
+> memory connect --target all --mode auto --retire-secondbrain
+> ```
 
 > 大多数 Obsidian / 文件系统 MCP 只能「只读」，或者直接把 `write_file` / `delete` 裸露给大模型——既容易静默覆盖破坏笔记，又在每次调用时把整篇全文和缩进 JSON 灌进上下文狂烧 Token。
 >
-> **`secondbrain-mcp`** 是一个从真实生产环境打磨出来的单核心 Python MCP 网关，专为 Claude Code、Cursor、Codex、Antigravity、ZCode 等 AI 客户端打造：**零外部服务、零云端锁定，让 AI 既敢写又写不坏，且极致省 Token。**
+> **`secondbrain-mcp`** 是一个从真实使用场景打磨出来的单核心 Python MCP 网关，专为 Claude Code、Cursor、Codex、Antigravity、ZCode 等 AI 客户端打造：**零外部服务、零云端锁定，让 AI 既敢写又写不坏，且极致省 Token。**
+
+## 🧪 30 秒工程质量与自动化测试验收看板
+
+> 面向测试开发 / 软件测试 / 系统交付技术面试官的一屏验收视图——下方每项数据均可在本地一条命令直接复现。
+
+| 验收维度 | 实测基线 | 一键复现命令 |
+|---|---|---|
+| **全量自动化测试 (`pytest`)** | **444 passed, 3 skipped**（覆盖单元、端到端协议、并发哈希锁、四层隐私隔离与回滚；从 v0.3.1 的 427 passed 持续演进至 v0.4.0 的 444 passed） | `pytest -q` |
+| **端到端契约健康检查** | **20/20 契约断言 + 3/3 实时检索全绿（`passed: true`）**：校验 15 个工具 Schema、缺/错哈希拒绝与自愈、隐私区拦截、归档回滚与 SHA-256 审计链 | `python -m secondbrain_mcp.adapters.healthcheck` |
+| **跨平台 CI 与静态门禁** | GitHub Actions 双平台矩阵（`Ubuntu / Windows × Python 3.10 / 3.12`）+ `ruff` 静态检查 | `ruff check src tests` |
+| **静默缺陷定位闭环案例** | **0 字节空文档自愈空转缺陷**：空文件生成 0 个索引块触发增量索引无限重建 → 查 SQLite 索引表与切片日志定位根因，修复并沉淀回归用例 `test_empty_note_converges_after_first_index` | `pytest -k test_empty_note_converges_after_first_index` |
+| **容器化交付模板** | 内置非 root `Dockerfile` + `docker-compose.yml` 与 `demo-vault` 及 `HEALTHCHECK` 契约探针 | `docker compose build && docker compose run --rm secondbrain-mcp python -m secondbrain_mcp.adapters.healthcheck` |
 
 ## ✨ 为什么选择 `secondbrain-mcp`？
 

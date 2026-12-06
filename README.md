@@ -4,7 +4,7 @@
 
 **Give AI agents safe, token-efficient, long-term read/write memory over your local Obsidian Markdown vault.**
 
-[![Version](https://img.shields.io/badge/version-v0.4.0-blue.svg)](https://github.com/stone1524/secondbrain-mcp)
+[![Version](https://img.shields.io/badge/version-v0.4.1-blue.svg)](https://github.com/stone1524/secondbrain-mcp)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](https://www.python.org/)
 [![MCP](https://img.shields.io/badge/MCP-15_Tools_%2B_outputSchema-00A86B.svg)](https://modelcontextprotocol.io/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
@@ -18,11 +18,30 @@
 ---
 
 > [!IMPORTANT]
-> **Successor Project Available (`stone1524/memory`)**: If you want **pure AI-efficiency** with zero Markdown/filesystem sync overhead, `<3ms` warm Rust IPC daemon, `-86%` MCP schema token cost (4 deep primitives), universal MCP stdio/Streamable HTTP/OpenAPI/CLI interfaces, and E2E encrypted snapshots, migrate to our next-generation Rust kernel: **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)** (`memory import-vault <your-vault>` cleanly migrates active notes while hard-skipping `95_Private`). This Python repository remains available in maintenance mode for users who require live Obsidian Markdown files as source of truth.
+> **Final Archived Release (`v0.4.1`) — Converged into [`stone1524/memory`](https://github.com/stone1524/memory) (`v0.5.0+`)**: This repository is now **archived as a completed reference implementation** (including non-root Docker packaging, 444 automated tests, and the 20/20 deployment contract probe). Active development and multi-section long-document memory have converged into our single-binary Rust kernel **[`github.com/stone1524/memory`](https://github.com/stone1524/memory)** (`<3ms` warm daemon, native H2 section graph + 1-hop `toc`, z-score calibrated `bge-small-zh-v1.5`, sealed `private:*` scope, and 4 compact MCP primitives).
+>
+> **3-Command Migration to `memory` (`v0.5.0+`)**:
+> ```bash
+> memory import-vault /path/to/ObsidianVault               # Migrates active notes as H2-indexed docs (hard-skips 95_Private & 98_Archive)
+> memory import-private /path/to/ObsidianVault/95_Private  # Optional: local-only sealed private:* import run directly by you
+> memory connect --target all --mode auto --retire-secondbrain
+> ```
 
 > Most Obsidian / filesystem MCP servers let agents **read** notes, or hand them raw `write_file` / `delete` tools that can silently corrupt your vault while burning thousands of tokens per call.
 >
 > **`secondbrain-mcp`** is a single-core, local-first Python MCP gateway built specifically so AI agents (Claude Code, Cursor, Codex, Antigravity, ZCode, Claude Desktop) can **safely read, search, maintain, and evolve** a real knowledge base — with zero external servers and zero cloud lock-in.
+
+## 🧪 30-Second Engineering QA & Verification Showcase（工程质量与自动化验收看板）
+
+> Built for quick technical review by QA / SDET / Systems Engineering leads — every claim below is reproducible locally via one command.
+
+| Verification Layer | Verified Baseline | Reproducible Command |
+|---|---|---|
+| **Automated Test Suite (`pytest`)** | **444 passed, 3 skipped** (unit + E2E protocol + privacy + concurrency + rollback; v0.3.1 baseline 427 passed → v0.4.0 expanded to 444 passed) | `pytest -q` |
+| **Deployment Contract Probe** | **20/20 contract assertions + 3/3 live checks `passed: true`** (15 tool schemas, 16-hex hash conflict recovery, 4-layer privacy deny, archive/restore, SHA-256 audit chain) | `python -m secondbrain_mcp.adapters.healthcheck` |
+| **Cross-Platform CI & Lint** | GitHub Actions matrix (`Ubuntu / Windows × Python 3.10 / 3.12`) + `ruff` static lint | `ruff check src tests` |
+| **Real Defect Closure Case** | **0-byte empty note silent-loop fix**: empty file generated 0 index chunks, causing incremental self-heal to re-index forever → isolated via SQLite index + chunk logs, fixed and locked by regression test `test_empty_note_converges_after_first_index` | `pytest -k test_empty_note_converges_after_first_index` |
+| **Containerized Packaging** | Non-root `Dockerfile` + `docker-compose.yml` bundled with `demo-vault` & built-in `HEALTHCHECK` | `docker compose build && docker compose run --rm secondbrain-mcp python -m secondbrain_mcp.adapters.healthcheck` |
 
 ## ✨ Why `secondbrain-mcp`?
 

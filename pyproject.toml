@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "secondbrain-mcp"
-version = "0.4.0"
+version = "0.4.1"
 description = "Safety-first, AI-native MCP server giving AI agents token-efficient read/write long-term memory over your local Obsidian Markdown vault (hash-locked writes, zero-delete rollback archiving, 4-layer privacy hard-deny, local SQLite hybrid RAG + supersession graph)."
 readme = "README.md"
 license = { file = "LICENSE" }

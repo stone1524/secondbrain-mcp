@@ -1,0 +1,23 @@
+services:
+  secondbrain-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: secondbrain-mcp:local
+    stdin_open: true
+    tty: false
+    environment:
+      SB_VAULT_ROOT: /app/demo-vault
+      SB_STATE_ROOT: /tmp/sb-state
+      SB_AGENT_LABEL: docker-client
+    volumes:
+      - ./demo-vault:/app/demo-vault:ro
+      - sb_state:/tmp/sb-state
+    healthcheck:
+      test: ["CMD", "python", "-m", "secondbrain_mcp.adapters.healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  sb_state:

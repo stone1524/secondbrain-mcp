@@ -14,6 +14,6 @@ modules (``server.py``, ``tools.py``, ``retrieval.py``, ``hashing.py``,
 ``locking.py``, ``paths.py``, ``archive.py``, ``audit.py``) have been deleted.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__: list[str] = []
